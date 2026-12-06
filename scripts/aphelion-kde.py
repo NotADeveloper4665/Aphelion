@@ -34,7 +34,8 @@ def private_env(source, root):
         APHELION_PRIVATE_KDE="1", XDG_RUNTIME_DIR=str(root),
         XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
         XDG_CACHE_HOME=str(root / "cache"), XDG_STATE_HOME=str(root / "state"),
-        XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="KDE", QT_QPA_PLATFORM="wayland",
+        XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="KDE", XDG_MENU_PREFIX="plasma-",
+        QT_QPA_PLATFORM="wayland",
         KWIN_COMPOSE="O2", PULSE_SERVER=f"unix:{root / 'pulse' / 'native'}",
     )
     return env

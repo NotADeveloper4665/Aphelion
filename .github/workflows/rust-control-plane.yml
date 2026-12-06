@@ -100,7 +100,18 @@ jobs:
             exit 0
           fi
           sudo apt-get install --no-install-recommends -y kwin-wayland plasma-workspace xwayland libegl-mesa0
-          sudo chmod a+rw /dev/dri/renderD*
+          devices=()
+          for node in /dev/dri/card* /dev/dri/renderD*; do
+            [[ -c "$node" ]] || continue
+            driver="$(readlink -f "/sys/class/drm/${node##*/}/device/driver" || true)"
+            [[ "${driver##*/}" == vgem ]] && devices+=("$node")
+          done
+          if (("${#devices[@]}" == 0)); then
+            echo "::notice::No vgem-owned DRM nodes; native private KDE playback was not verified"
+            exit 0
+          fi
+          # Only the disposable test VM's vgem nodes, including KWin's card node.
+          sudo chmod a+rw "${devices[@]}"
           LIBGL_ALWAYS_SOFTWARE=1 timeout --kill-after=5s 110s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" kde
       - name: Install isolated mDNS test dependencies
         run: sudo apt-get install --no-install-recommends -y avahi-daemon avahi-utils tcpdump python3-scapy

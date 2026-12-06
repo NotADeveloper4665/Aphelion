@@ -153,7 +153,7 @@ impl PrivateKde {
                 reader_stop.store(true, Ordering::Release);
             }
         })?;
-        let result = rx.recv_timeout(START_TIMEOUT * 2 + Duration::from_secs(2))
+        let result = rx.recv_timeout(START_TIMEOUT * 3 + Duration::from_secs(2))
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "private KWin did not provide capture readiness"))
             .and_then(|r| r);
         match result {
@@ -184,6 +184,11 @@ fn run(stop: &AtomicBool, enable_input: bool,
     let _registry = display.get_registry(&qh, ());
     let _sync = display.sync(&qh, ());
     await_condition(&mut queue, &mut state, stop, |s| s.registry_done, "private KWin registry timed out")?;
+    // KWin can expose the socket before its output and screencast plug-in are ready.
+    // Keep the registry subscribed without bypassing the executable allowlist.
+    await_condition(&mut queue, &mut state, stop, |s| {
+        !s.outputs.is_empty() && s.screencast.is_some() && (!enable_input || s.fake.is_some())
+    }, "KWin did not grant private capture/input; check the private desktop entry and DRM access")?;
     if state.outputs.len() != 1 {
         return Err(io::Error::other(format!("expected one private KWin output, found {}", state.outputs.len())));
     }
