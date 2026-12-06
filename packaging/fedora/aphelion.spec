@@ -45,8 +45,10 @@ CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release --locked --offline -p apheli
 install -Dpm0755 target/release/aphelion-video-host %{buildroot}%{_bindir}/aphelion-video-host
 install -Dpm0755 scripts/aphelion-kde.py %{buildroot}%{_libexecdir}/aphelion/aphelion-kde.py
 install -Dpm0755 packaging/fedora/aphelion-kde %{buildroot}%{_bindir}/aphelion-kde
+install -Dpm0644 streamer/src/phrase_words/LICENSE %{buildroot}%{_licensedir}/%{name}/BIP39-LICENSE
 
 %files
+%license %{_licensedir}/%{name}/BIP39-LICENSE
 %if @APHELION_DISTRIBUTABLE@
 %license LICENSE
 %license packaging/fedora/REDISTRIBUTION.md

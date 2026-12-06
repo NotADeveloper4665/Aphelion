@@ -53,6 +53,7 @@ jobs:
           test "${#rpm[@]}" = 1
           dnf -y install "${rpm[0]}"
           aphelion-kde --help
+          cmp streamer/src/phrase_words/LICENSE /usr/share/licenses/aphelion/BIP39-LICENSE
           for element in pipewiresrc h264parse glupload glcolorconvert; do
             gst-inspect-1.0 "$element" >/dev/null
           done

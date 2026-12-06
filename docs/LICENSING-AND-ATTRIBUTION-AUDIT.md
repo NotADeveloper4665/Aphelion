@@ -53,6 +53,24 @@ The experimental Rust media adapters invoke system-provided GStreamer and FFmpeg
 4. Decide Aphelion's license only after the maintainer confirms the intended code provenance and distribution model.
 5. Include required license texts, notices, attribution, and corresponding source availability in any distribution where required.
 
+## Fedora alpha review: observed package contents
+
+This is packaging evidence, not a project license choice or a completed
+redistribution review.
+
+| Item | Observed provenance and packaging treatment |
+| --- | --- |
+| Six-word pairing vocabulary | The embedded [Aphelion word list](../streamer/src/phrase_words/english.txt) is byte-for-byte identical to the [BIP-39 English list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt), Git blob `942040ed50f7205cafc465496229128ba4f78e75`. It is not Syzygy's EFF-derived list. The RPM installs the retained notice as `BIP39-LICENSE`; clean Fedora CI checks the installed copy against the source. |
+| Rust dependencies | The committed workspace lockfile pins the resolutions used by Cargo. CI generated an inventory of the declared licenses; this is input for a component-by-component review, not a statement that every bundled notice is present or every declaration is accurate. |
+| Source RPM | `build-alpha.sh` snapshots the source revision and vendors the locked Cargo sources for an offline RPM build. The review must cover that source archive as well as the executable, including vendored and target-specific source and accompanying notices. |
+| Binary RPM | The spec builds the native host and installs the host, Python launcher, shell entry point and documentation. It does not ship the stock Moonlight client or the Java interoperability test dependency from CI. The public fixture keys in the source tree are test-only, not installed identities. |
+| Runtime media stack | PipeWire, WirePlumber, KDE, and the required GStreamer pieces are system packages, not bundled copies. Optional audio, NVENC, and other encoder support depend on what is already installed and working on the host. |
+
+Before enabling the distribution workflow, finish the source and locked
+dependency review, select the project license with the maintainer, and
+complete the approved license/attribution and validation records named in
+the [Fedora packaging checklist](../packaging/fedora/README.md).
+
 ## Source references
 
 - [Syzygy LICENSE](https://github.com/NotADeveloper4665/Syzygy/blob/main/LICENSE)
