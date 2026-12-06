@@ -28,9 +28,10 @@ mod linux {
     use aphelion_streamer::{
         moonlight_bootstrap::MoonlightBootstrapService,
         moonlight_discovery::{AppId, DiscoveryApp, MoonlightDiscovery},
-        moonlight_launch_broker::{MoonlightLaunchBroker, StockAudioSession, StockVideoSession},
+        moonlight_launch_broker::{MoonlightLaunchBroker, StockAudioSession},
         moonlight_pairing_coordinator::MoonlightPairingCoordinator,
         moonlight_pairing_store::MoonlightPairingStore,
+        native_video_status::{NativeVideoWorker, VideoStatus},
         tls_http::{server_tls_config, PairedTlsHttpListener, TlsHttpError},
     };
     use nix::fcntl::{fcntl, FcntlArg};
@@ -218,11 +219,16 @@ mod linux {
             }
             stop.store(true, Ordering::Release);
         });
+        let managed_status = std::env::var_os("APHELION_NATIVE_STATUS_V1").is_some();
+        if managed_status { println!("VIDEO-STATUS/1 ready"); }
         println!("READY http={} https={}", bootstrap.local_addr()?, paired.local_addr()?);
         io::stdout().flush()?;
 
         let mut announced = HashSet::new();
-        let mut videos: Vec<JoinHandle<()>> = Vec::new();
+        // Sequence is process-local and does not contain a client identifier.
+        let mut next_video = 0u64;
+        let mut videos: Vec<(u64, NativeVideoWorker)> = Vec::new();
+        let mut audio_tasks: Vec<JoinHandle<()>> = Vec::new();
         while !stopping.load(Ordering::Acquire) {
             if let Ok(pending) = bootstrap.pending_requests() {
                 announced.retain(|id| pending.iter().any(|summary| &summary.approval_id == id));
@@ -240,24 +246,39 @@ mod linux {
             let _ = broker.poll_control_peers();
             let _ = broker.poll_media_peers();
             if let Ok(Some(video)) = broker.take_ready_video() {
-                videos.push(thread::spawn(move || run_video(video)));
+                match NativeVideoWorker::spawn(video) {
+                    Ok(worker) => {
+                        next_video = next_video.checked_add(1).expect("video sequence exhausted");
+                        videos.push((next_video, worker));
+                    }
+                    Err(error) => eprintln!("Could not start video worker: {error}"),
+                }
             }
             if let Ok(Some(audio)) = broker.take_ready_audio() {
-                videos.push(thread::spawn(move || run_audio(audio)));
+                audio_tasks.push(thread::spawn(move || run_audio(audio)));
             }
             let mut i = 0;
             while i < videos.len() {
-                if videos[i].is_finished() {
-                    let _ = videos.swap_remove(i).join();
-                } else {
-                    i += 1;
-                }
+                let (sequence, video) = &mut videos[i];
+                let id = *sequence;
+                if video.poll(|status| report_video(managed_status, id, status)) {
+                    log_video_exit(videos.swap_remove(i).1.finish());
+                } else { i += 1; }
+            }
+            let mut i = 0;
+            while i < audio_tasks.len() {
+                if audio_tasks[i].is_finished() {
+                    let _ = audio_tasks.swap_remove(i).join();
+                } else { i += 1; }
             }
             thread::sleep(IDLE);
         }
         bootstrap.shutdown();
         broker.shutdown();
-        for task in listeners.into_iter().chain(videos) { let _ = task.join(); }
+        for (sequence, video) in videos {
+            log_video_exit(video.shutdown(|status| report_video(managed_status, sequence, status)));
+        }
+        for task in listeners.into_iter().chain(audio_tasks) { let _ = task.join(); }
         Ok(())
     }
 
@@ -271,13 +292,15 @@ mod linux {
         }
     }
 
-    fn run_video(mut video: StockVideoSession) {
-        loop {
-            match video.pump_once() {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(error) => { eprintln!("Video worker stopped: {error}"); break; }
-            }
+    fn report_video(enabled: bool, sequence: u64, status: VideoStatus) {
+        if enabled { println!("{}", status.record(sequence)); }
+    }
+
+    fn log_video_exit(exit: thread::Result<Result<(), aphelion_streamer::pipeline::PipelineError>>) {
+        match exit {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("Video worker stopped: {error}"),
+            Err(_) => eprintln!("Video worker panicked"),
         }
     }
 }

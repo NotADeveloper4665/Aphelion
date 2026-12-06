@@ -1084,7 +1084,9 @@ mod tests {
         let mut child = ChildGuard(Command::new(binary)
             .arg(format!("rtspenc://{address}")).arg(capture)
             .stdout(Stdio::inherit()).stderr(Stdio::inherit()).spawn().unwrap());
+        use crate::native_video_status::{NativeVideoWorker, VideoStatus};
         let mut video_task = None;
+        let mut observations = Vec::new();
         let mut audio_task = None;
         let until = Instant::now() + Duration::from_secs(28);
         let status = loop {
@@ -1096,11 +1098,13 @@ mod tests {
             broker.poll_control_peers().unwrap();
             broker.poll_media_peers().unwrap();
             if video_task.is_none() {
-                if let Some(mut video) = broker.take_ready_video().unwrap() {
-                    video_task = Some(thread::spawn(move || -> Result<(), crate::pipeline::PipelineError> {
-                        while video.pump_once()?.is_some() {}
-                        Ok(())
-                    }));
+                if let Some(video) = broker.take_ready_video().unwrap() {
+                    video_task = Some(NativeVideoWorker::spawn(video).unwrap());
+                }
+            }
+            if let Some(video) = video_task.as_mut() {
+                if video.poll(|status| observations.push(status)) {
+                    video_task.take().unwrap().finish().unwrap().unwrap();
                 }
             }
             if audio_task.is_none() {
@@ -1115,7 +1119,20 @@ mod tests {
         };
         broker.shutdown();
         assert!(status.is_some_and(|status| status.success()), "stock Moonlight did not complete: {status:?}");
-        video_task.expect("live stock video worker").join().unwrap().unwrap();
+        if let Some(video) = video_task {
+            video.shutdown(|status| observations.push(status)).unwrap().unwrap();
+        }
+        let Some(VideoStatus::Started(first)) = observations.first().copied() else {
+            panic!("sender did not observe the first live stock-client delivery");
+        };
+        let Some(VideoStatus::Stopped(last)) = observations.last().copied() else {
+            panic!("sender did not observe stock-client video teardown");
+        };
+        assert_eq!(first.frames, 1);
+        assert!(first.packets > 0 && first.bytes > 0);
+        assert!(last.frames >= first.frames && last.packets >= first.packets && last.bytes >= first.bytes);
+        assert_eq!(observations.iter().filter(|event| matches!(event, VideoStatus::Started(_))).count(), 1);
+        assert_eq!(observations.iter().filter(|event| matches!(event, VideoStatus::Stopped(_))).count(), 1);
         audio_task.expect("live stock audio worker").join().unwrap().unwrap();
         let decoded = Command::new("ffmpeg").args(["-nostdin","-v","error","-xerror","-f","h264","-i"])
             .arg(capture).args(["-frames:v","1","-pix_fmt","gray","-f","rawvideo","pipe:1"])

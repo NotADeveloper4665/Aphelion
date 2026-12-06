@@ -52,7 +52,10 @@ fn supervisor_owns_the_real_native_host_and_reaps_it_after_local_pairing() {
     assert!(xml.contains(&format!("<HttpsPort>{}</HttpsPort>", https.port())));
     let health: Value = serde_json::from_str(&wait_for(&rx, "supervisor: initial health => ")).unwrap();
     assert_eq!(health["process_id"], pid);
-    assert_eq!(health["client_session_count"], Value::Null);
+    assert_eq!(health["client_session_count"], 0);
+    assert_eq!(health["client_session_count_source"], "native_video_sender");
+    assert_eq!(health["stream_ready"], false);
+    assert_eq!(health["video_sessions"], json!([]));
     let peer_cert: String = include_bytes!("../../streamer/tests/fixtures/client-cert.der")
         .iter().map(|b| format!("{b:02X}")).collect();
     let mut held = connect(http, &format!(
@@ -68,6 +71,9 @@ fn supervisor_owns_the_real_native_host_and_reaps_it_after_local_pairing() {
     writeln!(terminal, "stop").unwrap();
     let stop: Value = serde_json::from_str(&wait_for(&rx, "supervisor: stop_host => ")).unwrap();
     assert_eq!(stop["state"], "stopped");
+    let lifetime: Value = serde_json::from_str(&wait_for(&rx, "supervisor: client session lifecycle summary => ")).unwrap();
+    assert_eq!(lifetime["started_total"], 0);
+    assert_eq!(lifetime["active_at_shutdown"], 0);
     let deadline = Instant::now() + WAIT;
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() { break status; }

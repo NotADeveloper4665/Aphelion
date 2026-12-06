@@ -18,6 +18,7 @@ pub mod moonlight_session;
 pub mod encoder;
 pub mod moonlight_video;
 pub mod pipeline;
+pub mod native_video_status;
 pub mod moonlight_sdp;
 pub mod rtsp_connection;
 pub mod moonlight_pairing_key;

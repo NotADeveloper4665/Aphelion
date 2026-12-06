@@ -1,7 +1,10 @@
+#[path = "native_worker/status.rs"]
+mod status;
+
 use aphelion_supervisor::{protocol_version_supported, Message, MAX_MESSAGE_BYTES};
 use nix::{sys::signal::{kill, Signal}, unistd::Pid};
 use serde_json::{json, Value};
-use std::{env, io, net::SocketAddr, path::PathBuf, process::Stdio, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{env, io, net::SocketAddr, path::PathBuf, process::Stdio, sync::{Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpStream, UnixStream},
@@ -43,6 +46,7 @@ async fn run() -> Result<()> {
 
     let mut host: Option<NativeHost> = None;
     let mut last_exit = None;
+    let mut video = status::Status::new(worker_id, generation);
     let mut startup_blocked = false;
     loop {
         let request = match read_message(&mut reader).await {
@@ -55,11 +59,15 @@ async fn run() -> Result<()> {
         validate_request(&request, worker_id, generation)?;
         reject_session_id(&request)?;
         if let Some(process) = host.as_mut() {
-            if let Some(status) = process.child.try_wait()? {
-                last_exit = Some(status.to_string());
+            let exit = process.child.try_wait()?;
+            if exit.is_some() { process.drain_stdout().await; }
+            publish(&mut writer, process.collect(&mut video)).await?;
+            if let Some(exit) = exit {
+                last_exit = Some(exit.to_string());
+                publish(&mut writer, video.end_all("host_exited")).await?;
                 host = None;
-                if !status.success() && !portal {
-                    return Err(format!("native host exited after readiness: {status}").into());
+                if !exit.success() && !portal {
+                    return Err(format!("native host exited after readiness: {exit}").into());
                 }
                 // A stopped or revoked portal session must never reopen the
                 // permission chooser automatically.
@@ -77,6 +85,7 @@ async fn run() -> Result<()> {
                 } else {
                     match NativeHost::start(&config, if portal { PORTAL_START } else { PLAIN_START }).await {
                         Ok(process) => {
+                            video.reset_process();
                             let response = process.started(false);
                             host = Some(process);
                             response
@@ -91,34 +100,48 @@ async fn run() -> Result<()> {
             }
             "host.stop" => {
                 let was_running = host.is_some();
-                if let Some(mut process) = host.take() { last_exit = Some(process.stop().await?.to_string()); }
+                if let Some(mut process) = host.take() {
+                    last_exit = Some(process.stop().await?.to_string());
+                    publish(&mut writer, process.collect(&mut video)).await?;
+                    publish(&mut writer, video.end_all("host_stopped")).await?;
+                }
                 json!({"ok": true, "state": "stopped", "was_running": was_running, "stream_ready": false})
             }
             "worker.health" => {
                 let observed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-                json!({
+                let media = video.health();
+                let streaming = media["stream_ready"] == true;
+                let active = media["client_session_count"].as_u64().unwrap_or(0) > 0;
+                let mut health = json!({
                     "health_schema_version": 1,
                     "observed_at_unix_ms": observed,
-                    "state": if host.is_some() { "listeners_ready" } else { "stopped" },
+                    "state": if streaming { "streaming" } else if active { "video_stalled" }
+                        else if host.is_some() { "listeners_ready" } else { "stopped" },
                     "process_running": host.is_some(),
                     "listeners_ready": host.is_some(),
                     "process_id": host.as_ref().and_then(|p| p.child.id()),
                     "host_uptime_ms": host.as_ref().map(|p| p.started.elapsed().as_millis()),
                     "last_exit": last_exit,
-                    "stream_ready": false,
-                    "client_session_count": null,
-                    "client_session_count_source": "not_reported_by_native_process_adapter",
                     "subsystems": {
-                        "network": {"state": if host.is_some() { "listeners_ready" } else { "stopped" }},
+                        "network": {"state": if streaming { "sending_video" }
+                            else if host.is_some() { "listeners_ready" } else { "stopped" }},
                         "capture": {"state": "unavailable"},
                         "encoder": {"state": "unavailable"},
                         "audio": {"state": "unavailable"},
                         "input": {"state": "unavailable"}
                     }
-                })
+                });
+                if let (Some(health), Some(media)) = (health.as_object_mut(), media.as_object()) {
+                    health.extend(media.clone());
+                }
+                health
             }
             "worker.shutdown" => {
-                if let Some(mut process) = host.take() { process.stop().await?; }
+                if let Some(mut process) = host.take() {
+                    process.stop().await?;
+                    publish(&mut writer, process.collect(&mut video)).await?;
+                    publish(&mut writer, video.end_all("host_stopped")).await?;
+                }
                 send_response(&mut writer, &request, worker_id, generation, json!({"ok": true, "state": "shutdown"})).await?;
                 return Ok(());
             }
@@ -130,7 +153,8 @@ async fn run() -> Result<()> {
 
 struct NativeHost {
     child: Child,
-    stdout: JoinHandle<()>,
+    stdout: Option<JoinHandle<()>>,
+    status: Arc<Mutex<status::Inbox>>,
     started: Instant,
     http: SocketAddr,
     https: SocketAddr,
@@ -139,10 +163,12 @@ struct NativeHost {
 impl NativeHost {
     async fn start(config: &[String], startup: Duration) -> Result<Self> {
         let bin = env::current_exe()?.with_file_name("aphelion-video-host");
-        let mut child = Command::new(bin).args(config).stdin(Stdio::inherit())
+        let mut child = Command::new(bin).args(config).env("APHELION_NATIVE_STATUS_V1", "1").stdin(Stdio::inherit())
             .stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
         let pipe = child.stdout.take().ok_or("native host stdout is not available")?;
         let (ready, readiness) = oneshot::channel();
+        let status = Arc::new(Mutex::new(status::Inbox::default()));
+        let inbox = status.clone();
         let stdout = tokio::spawn(async move {
             let mut ready = Some(ready);
             let mut pipe = BufReader::new(pipe);
@@ -154,11 +180,16 @@ impl NativeHost {
                     _ => break,
                 }
                 let Ok(line) = std::str::from_utf8(&bytes) else { break; };
+                if line.starts_with(status::PREFIX) {
+                    inbox.lock().unwrap().take_line(line);
+                    continue;
+                }
                 if let Some(ready) = ready.take_if(|_| parse_readiness(line).is_some()) {
                     let _ = ready.send(parse_readiness(line).expect("checked readiness"));
                 }
                 print!("{line}");
             }
+            inbox.lock().unwrap().close();
         });
         let outcome: Result<(SocketAddr, SocketAddr)> = match timeout(startup, async {
             tokio::select! {
@@ -177,7 +208,7 @@ impl NativeHost {
                 return Err(error);
             }
         };
-        let mut process = Self { child, stdout, started: Instant::now(), http, https };
+        let mut process = Self { child, stdout: Some(stdout), status, started: Instant::now(), http, https };
         for endpoint in [http, https] {
             if !matches!(timeout(Duration::from_secs(2), TcpStream::connect(endpoint)).await, Ok(Ok(_))) {
                 let _ = process.stop().await;
@@ -195,13 +226,33 @@ impl NativeHost {
 
     async fn stop(&mut self) -> Result<std::process::ExitStatus> {
         let result = stop_owned(&mut self.child).await;
-        self.stdout.abort();
+        self.drain_stdout().await;
         result
+    }
+
+    async fn drain_stdout(&mut self) {
+        if let Some(mut stdout) = self.stdout.take() {
+            if timeout(Duration::from_secs(1), &mut stdout).await.is_err() {
+                stdout.abort();
+                self.status.lock().unwrap().close();
+            }
+        }
+    }
+
+    fn collect(&self, video: &mut status::Status<'_>) -> Vec<Message> {
+        video.collect(&mut self.status.lock().unwrap())
     }
 }
 
 impl Drop for NativeHost {
-    fn drop(&mut self) { self.stdout.abort(); }
+    fn drop(&mut self) {
+        if let Some(stdout) = &self.stdout { stdout.abort(); }
+    }
+}
+
+async fn publish<W: AsyncWrite + Unpin>(writer: &mut W, events: Vec<Message>) -> Result<()> {
+    for event in events { send_message(writer, &event).await?; }
+    Ok(())
 }
 
 fn parse_readiness(line: &str) -> Option<(SocketAddr, SocketAddr)> {
@@ -248,7 +299,7 @@ where
             json!({
                 "build": env!("CARGO_PKG_NAME").to_owned() + "/" + env!("CARGO_PKG_VERSION"),
                 "adapter": "native-video-host-process",
-                "capabilities": ["host.start", "host.stop", "worker.health", "worker.shutdown"]
+                "capabilities": ["host.start", "host.stop", "worker.health", "worker.shutdown", "session.started", "session.stopped"]
             }),
         ),
     )
