@@ -2,6 +2,9 @@
 #[cfg(target_os = "linux")]
 #[path = "aphelion_video_host/portal.rs"]
 mod portal;
+#[cfg(target_os = "linux")]
+#[path = "aphelion_video_host/mdns.rs"]
+mod mdns;
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -23,7 +26,7 @@ mod linux {
         collections::HashSet, error::Error, fs, io::{self, BufRead, Write},
         net::{IpAddr, SocketAddr}, os::fd::{FromRawFd, OwnedFd},
         path::Path, sync::{atomic::{AtomicBool, Ordering}, Arc},
-        thread::{self, JoinHandle}, time::Duration,
+        thread::{self, JoinHandle}, time::{Duration, Instant},
     };
     use aphelion_streamer::{
         encoder::H264Backend,
@@ -36,6 +39,7 @@ mod linux {
         tls_http::{server_tls_config, PairedTlsHttpListener, TlsHttpError},
     };
     use nix::fcntl::{fcntl, FcntlArg};
+    use super::mdns::{Announcement, Scope};
     use rsa::{pkcs8::DecodePrivateKey, traits::PublicKeyParts, RsaPrivateKey};
     use sha2::{Digest, Sha256};
     use zeroize::Zeroizing;
@@ -47,7 +51,8 @@ mod linux {
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=nvenc]\n",
         "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
-        "No mDNS. Video is the default; audio requires a named source and input requires local portal consent."
+        "Discovery is off unless --mdns-interface=IFNAME selects the private IPv4 LAN for the bound listeners.\n",
+        "Video is the default; audio requires a named source and input requires local portal consent."
     );
     const IDLE: Duration = Duration::from_millis(4);
 
@@ -65,6 +70,13 @@ mod linux {
             }
             args.retain(|arg| !arg.starts_with("--encoder="));
         }
+        let interfaces: Vec<_> = args.iter().filter_map(|arg| arg.strip_prefix("--mdns-interface=")).collect();
+        let mdns_interface = match interfaces.as_slice() {
+            [] => None,
+            [name] if !name.is_empty() && matches!(args.first().map(String::as_str), Some("serve" | "serve-portal")) => Some((*name).to_owned()),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "select at most one --mdns-interface=IFNAME when serving").into()),
+        };
+        if mdns_interface.is_some() { args.retain(|arg| !arg.starts_with("--mdns-interface=")); }
         let input_count = args.iter().filter(|arg| arg.as_str() == "--input").count();
         if input_count > 1 || (input_count == 1 && args.first().map(String::as_str) != Some("serve-portal")) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "--input requires the local serve-portal chooser").into());
@@ -88,10 +100,12 @@ mod linux {
             }
             [cmd, state, cert, key] if cmd == "init" => initialize(state.as_ref(), cert.as_ref(), key.as_ref()),
             [cmd, state, ip, http, https, node, tail @ ..] if cmd == "serve" && tail.len() <= 1 => {
+                let ip = ip.parse()?;
+                let discovery = mdns_interface.map(|name| Scope::new(name, ip)).transpose()?;
                 check_encoder(video_encoder)?;
                 let remote = tail.first().map(|fd| inherited_portal_remote(fd)).transpose()?;
                 let node = node.parse()?;
-                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, stop_flag()?, audio, video_encoder,
+                serve(state.as_ref(), ip, http.parse()?, https.parse()?, stop_flag()?, audio, video_encoder, discovery,
                     move |broker, desktop| match remote {
                         Some(remote) => broker.with_portal_pipewire_remote(desktop, node, remote),
                         None => broker.with_authorized_pipewire(desktop, node),
@@ -99,7 +113,9 @@ mod linux {
                 )
             }
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
-                serve_portal(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, audio, input, video_encoder)
+                let ip = ip.parse()?;
+                let discovery = mdns_interface.map(|name| Scope::new(name, ip)).transpose()?;
+                serve_portal(state.as_ref(), ip, http.parse()?, https.parse()?, audio, input, video_encoder, discovery)
             }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
         }
@@ -149,7 +165,7 @@ mod linux {
         )).into())
     }
 
-    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool, video_encoder: H264Backend) -> Result<(), ErrorBox> {
+    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool, video_encoder: H264Backend, mdns_scope: Option<Scope>) -> Result<(), ErrorBox> {
         // Fail on an uninitialized host before asking the desktop owner to share.
         if MoonlightPairingStore::open(state)?.load_server_identity()?.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity").into());
@@ -161,7 +177,7 @@ mod linux {
             let grant = runtime.block_on(super::portal::RemoteGrant::authorize(stopping.clone()))
                 .map_err(|error| io::Error::other(format!("desktop input authorization failed: {error}")))?;
             let (node, provider, backend) = (grant.node(), grant.remote_provider(runtime.handle().clone()), grant.input(runtime.handle().clone()));
-            let result = serve(state, ip, http, https, stopping, audio, video_encoder, move |broker, desktop| {
+            let result = serve(state, ip, http, https, stopping, audio, video_encoder, mdns_scope, move |broker, desktop| {
                 broker.with_portal_remote_provider(desktop, node, provider)?.with_approved_desktop_input(backend)
             });
             runtime.block_on(grant.close());
@@ -171,7 +187,7 @@ mod linux {
             .map_err(|error| io::Error::other(format!("desktop authorization failed: {error}")))?;
         let node = grant.node();
         let provider = grant.remote_provider(runtime.handle().clone());
-        let result = serve(state, ip, http, https, stopping, audio, video_encoder, move |broker, desktop| {
+        let result = serve(state, ip, http, https, stopping, audio, video_encoder, mdns_scope, move |broker, desktop| {
             broker.with_portal_remote_provider(desktop, node, provider)
         });
         runtime.block_on(grant.close());
@@ -179,7 +195,7 @@ mod linux {
     }
 
     fn serve(
-        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>, audio: Option<String>, video_encoder: H264Backend,
+        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>, audio: Option<String>, video_encoder: H264Backend, mdns_scope: Option<Scope>,
         prepare: impl FnOnce(MoonlightLaunchBroker, AppId) -> io::Result<MoonlightLaunchBroker>,
     ) -> Result<(), ErrorBox> {
         if stopping.load(Ordering::Acquire) {
@@ -246,9 +262,20 @@ mod linux {
             }
             stop.store(true, Ordering::Release);
         });
+        let (http_address, https_address) = (bootstrap.local_addr()?, paired.local_addr()?);
+        let mut mdns = if stopping.load(Ordering::Acquire) { None } else {
+            mdns_scope.and_then(|scope| match Announcement::publish(scope, http_address, https_address) {
+                Ok(announcement) => Some(announcement),
+                Err(error) => {
+                    eprintln!("mDNS could not publish on the selected interface; add the host manually: {error}");
+                    None
+                }
+            })
+        };
+        let mut next_discovery_check = Instant::now() + Duration::from_secs(1);
         let managed_status = std::env::var_os("APHELION_NATIVE_STATUS_V1").is_some();
         if managed_status { println!("VIDEO-STATUS/1 ready"); }
-        println!("READY http={} https={}", bootstrap.local_addr()?, paired.local_addr()?);
+        println!("READY http={http_address} https={https_address}");
         io::stdout().flush()?;
 
         let mut announced = HashSet::new();
@@ -257,6 +284,13 @@ mod linux {
         let mut videos: Vec<(u64, NativeVideoWorker)> = Vec::new();
         let mut audio_tasks: Vec<JoinHandle<()>> = Vec::new();
         while !stopping.load(Ordering::Acquire) {
+            if mdns.is_some() && Instant::now() >= next_discovery_check {
+                if mdns.as_ref().is_some_and(|service| !service.scope_is_current()) {
+                    mdns.take();
+                    eprintln!("mDNS withdrawn because the selected interface or address changed");
+                }
+                next_discovery_check = Instant::now() + Duration::from_secs(1);
+            }
             if let Ok(pending) = bootstrap.pending_requests() {
                 announced.retain(|id| pending.iter().any(|summary| &summary.approval_id == id));
                 for item in pending {
@@ -300,6 +334,7 @@ mod linux {
             }
             thread::sleep(IDLE);
         }
+        drop(mdns);
         bootstrap.shutdown();
         broker.shutdown();
         for (sequence, video) in videos {

@@ -58,6 +58,11 @@ jobs:
       - name: Verify real Linux capture through the managed host and stock Moonlight
         run: timeout --kill-after=5s 75s dbus-run-session -- bash streamer/tests/headless_pipewire.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client"
 
+      - name: Install isolated mDNS test dependencies
+        run: sudo apt-get install --no-install-recommends -y avahi-daemon avahi-utils tcpdump python3-scapy
+      - name: Verify opt-in Moonlight discovery and withdrawal on a private link
+        run: sudo env GITHUB_ACTIONS=true timeout --kill-after=5s 45s unshare --mount --net --propagation private dbus-run-session -- bash streamer/tests/headless_mdns.sh
+
       - name: Reject explicitly selected NVENC on the GPU-less runner
         shell: bash
         run: |
