@@ -1,5 +1,5 @@
 /* Hosted acceptance client using the pinned stock Moonlight common C library.
- * No UI, input, or desktop access: capture one real decode unit from loopback. */
+ * No UI, input, or desktop access: capture startup and recovery IDRs from loopback. */
 #define _POSIX_C_SOURCE 200809L
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -10,8 +10,8 @@
 #include <unistd.h>
 #include "Limelight.h"
 
-static FILE *video;
-static atomic_bool got_idr, got_audio;
+static FILE *video, *recovery;
+static atomic_bool got_idr, requested_refresh, got_recovery, got_audio;
 
 static void log_message(const char *fmt, ...) {
     va_list args;
@@ -22,14 +22,30 @@ static void log_message(const char *fmt, ...) {
 static void failed(int stage, int error) {
     fprintf(stderr, "Stock Moonlight stage %s failed: %d\n", LiGetStageName(stage), error);
 }
-static int submit_video(PDECODE_UNIT unit) {
-    if (unit->frameType != FRAME_TYPE_IDR || atomic_load(&got_idr)) return DR_OK;
-    if (unit->fullLength <= 0 || !unit->bufferList) return DR_NEED_IDR;
+static int write_idr(FILE *out, PDECODE_UNIT unit) {
+    if (unit->fullLength <= 0 || !unit->bufferList) return 0;
     for (PLENTRY piece = unit->bufferList; piece; piece = piece->next) {
-        if (piece->length <= 0 || fwrite(piece->data, 1, (size_t)piece->length, video) != (size_t)piece->length)
-            return DR_NEED_IDR;
+        if (piece->length <= 0 || fwrite(piece->data, 1, (size_t)piece->length, out) != (size_t)piece->length)
+            return 0;
     }
-    if (fflush(video) == 0) atomic_store(&got_idr, true);
+    return fflush(out) == 0;
+}
+
+static int submit_video(PDECODE_UNIT unit) {
+    if (!atomic_load(&got_idr)) {
+        if (unit->frameType != FRAME_TYPE_IDR) return DR_OK;
+        if (!write_idr(video, unit)) return DR_NEED_IDR;
+        atomic_store(&got_idr, 1);
+    } else if (unit->frameType != FRAME_TYPE_IDR && !atomic_exchange(&requested_refresh, 1)) {
+        // Simulate a decoder losing its reference frame; let stock Moonlight
+        // send its own urgent authenticated recovery request.
+        return DR_NEED_IDR;
+    } else if (unit->frameType == FRAME_TYPE_IDR && atomic_load(&requested_refresh)
+               && !atomic_load(&got_recovery) && unit->frameNumber < 32) {
+        // This is far earlier than the software encoder's ordinary GOP.
+        if (!write_idr(recovery, unit)) return DR_NEED_IDR;
+        atomic_store(&got_recovery, 1);
+    }
     return DR_OK;
 }
 static void submit_audio(char *data, int length) {
@@ -37,10 +53,12 @@ static void submit_audio(char *data, int length) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2; // authenticated loopback RTSP URL, output file
+    if (argc != 4) return 2; // authenticated loopback RTSP URL and two output files
     alarm(25);
     video = fopen(argv[2], "wb");
     if (!video) return 2;
+    recovery = fopen(argv[3], "wb");
+    if (!recovery) { fclose(video); return 2; }
 
     SERVER_INFORMATION server;
     STREAM_CONFIGURATION config;
@@ -78,17 +96,19 @@ int main(int argc, char **argv) {
     const int start = LiStartConnection(&server, &config, &listener, &decoder, &audio, NULL, 0, NULL, 0);
     if (start != 0) {
         fclose(video);
+        fclose(recovery);
         return 3;
     }
     const struct timespec sleep_interval = {0, 20 * 1000 * 1000};
-    for (int index = 0; index < 500 && (!atomic_load(&got_idr) || !atomic_load(&got_audio)); ++index)
+    for (int index = 0; index < 500 && (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || !atomic_load(&got_audio)); ++index)
         nanosleep(&sleep_interval, NULL);
     LiStopConnection();
     fclose(video);
-    if (!atomic_load(&got_idr) || !atomic_load(&got_audio)) {
-        fprintf(stderr, "Stock client received video IDR=%d audio=%d\n", atomic_load(&got_idr), atomic_load(&got_audio));
+    fclose(recovery);
+    if (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || !atomic_load(&got_audio)) {
+        fprintf(stderr, "Stock client received startup IDR=%d recovery IDR=%d audio=%d\n", atomic_load(&got_idr), atomic_load(&got_recovery), atomic_load(&got_audio));
         return 4;
     }
-    puts("Stock Moonlight received an H.264 IDR decode unit and an Opus audio packet");
+    puts("Stock Moonlight received startup and recovery H.264 IDRs and an Opus audio packet");
     return 0;
 }

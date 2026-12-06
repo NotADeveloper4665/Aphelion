@@ -5,7 +5,7 @@
 use std::{net::{IpAddr, SocketAddr}, time::{Duration, Instant}};
 
 use crate::{
-    capture::{CaptureError, FrameSource},
+    capture::{CaptureError, CapturedFrame, FrameSource},
     encoder::{EncodedAccessUnit, EncoderError, FfmpegH264Encoder, H264Backend},
     moonlight_video::{
         MoonlightSendError, MoonlightSendStats, MoonlightUdpSender, MoonlightVideoConfig,
@@ -240,19 +240,41 @@ impl<S: FrameSource> SoftwareVideoPipeline<S> {
         })
     }
 
+    fn capture(&mut self) -> Result<CapturedFrame, PipelineError> {
+        match self.source.next_frame() {
+            Ok(frame) => {
+                self.health.captured_frames = self.health.captured_frames.saturating_add(1);
+                self.latest_frame_received_at = Some(frame.received_at);
+                Ok(frame)
+            }
+            Err(error) => {
+                self.health.capture_failures = self.health.capture_failures.saturating_add(1);
+                Err(PipelineError::Capture(error))
+            }
+        }
+    }
+
+    pub(crate) fn refresh_keyframe(&mut self) -> Result<(), PipelineError> {
+        let first = self.capture()?;
+        let second = self.capture()?;
+        let idr = match self.encoder.restart().and_then(|_| self.encoder.prime(first, second)) {
+            Ok(idr) => idr,
+            Err(error) => {
+                self.health.encoder_failures = self.health.encoder_failures.saturating_add(1);
+                return Err(PipelineError::Encoder(error));
+            }
+        };
+        // Keep the sender, packet sequence, frame index and original clock.
+        self.submitted_frames = 2;
+        self.initial_idr = Some(idr);
+        Ok(())
+    }
+
     /// Captures and submits one frame, then sends an access unit if FFmpeg has completed
     /// one. AUD framing means the first output commonly becomes available after frame 2.
     pub fn pump_once(&mut self) -> Result<PipelineStep, PipelineError> {
         if let Some(unit) = self.initial_idr.take() { return self.send(unit); }
-        let frame = match self.source.next_frame() {
-            Ok(frame) => frame,
-            Err(error) => {
-                self.health.capture_failures = self.health.capture_failures.saturating_add(1);
-                return Err(PipelineError::Capture(error));
-            }
-        };
-        self.health.captured_frames = self.health.captured_frames.saturating_add(1);
-        self.latest_frame_received_at = Some(frame.received_at);
+        let frame = self.capture()?;
         if let Err(error) = self.encoder.submit(&frame) {
             self.health.encoder_failures = self.health.encoder_failures.saturating_add(1);
             return Err(PipelineError::Encoder(error));

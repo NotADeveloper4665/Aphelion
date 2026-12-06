@@ -107,6 +107,8 @@ impl std::error::Error for EncoderError {}
 /// while submitting frames so its two-unit output queue can apply bounded backpressure.
 pub struct FfmpegH264Encoder {
     config: EncoderConfig,
+    backend: H264Backend,
+    program: String,
     frame_bytes: usize,
     child: Child,
     stdin: Option<ChildStdin>,
@@ -171,7 +173,26 @@ impl FfmpegH264Encoder {
                 return Err(EncoderError::Spawn(error));
             }
         };
-        Ok(Self { config, frame_bytes, child, stdin: Some(stdin), output, reader: Some(reader), timestamps })
+        Ok(Self { config, backend, program: program.to_owned(), frame_bytes, child, stdin: Some(stdin), output, reader: Some(reader), timestamps })
+    }
+
+    /// The FFmpeg CLI has no runtime per-frame IDR command on this pipe. End
+    /// the old encoder (including its GPU slot and unsent access units) before
+    /// opening the same backend/profile. Never run a second encoder alongside it.
+    pub(crate) fn restart(&mut self) -> Result<(), EncoderError> {
+        self.stdin.take();
+        if self.child.try_wait().map_err(EncoderError::Read)?.is_none() {
+            let _ = self.child.kill();
+        }
+        self.child.wait().map_err(EncoderError::Read)?;
+        let (_, disconnected) = mpsc::sync_channel(0);
+        drop(std::mem::replace(&mut self.output, disconnected));
+        if let Some(reader) = self.reader.take() {
+            // A closed output queue is deliberate when invalidating old frames.
+            reader.join().map_err(|_| EncoderError::ReaderPanicked).map(|_| ())?;
+        }
+        *self = Self::spawn_backend_with_program(self.config, self.backend, &self.program)?;
+        Ok(())
     }
 
     fn validate_frame(&self, frame: &CapturedFrame) -> Result<(), EncoderError> {

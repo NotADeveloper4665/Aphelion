@@ -35,6 +35,7 @@ use crate::{
 
 const LAUNCH_LIFETIME: Duration = Duration::from_secs(30);
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(3);
+const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_LAUNCHES: usize = 8;
 const MAX_USED_KEYS: usize = 16_384;
 
@@ -95,6 +96,7 @@ impl Drop for StockAudioSession {
 pub(crate) struct PlaybackLease {
     pub(crate) running: AtomicBool,
     pub(crate) stopped: AtomicBool,
+    keyframe_requested: AtomicBool,
 }
 
 impl PlaybackLease {
@@ -114,12 +116,30 @@ pub struct StockVideoSession {
     pub app_id: AppId,
     worker: SoftwareVideoPipeline<RuntimeSource>,
     lifecycle: Arc<PlaybackLease>,
+    next_recovery: Option<Instant>,
 }
 impl StockVideoSession {
+    fn recovery_due(&self, now: Instant) -> bool {
+        self.next_recovery.is_none_or(|next| now >= next)
+    }
+
     pub fn pump_once(&mut self) -> Result<Option<PipelineStep>, PipelineError> {
         if self.lifecycle.stopped.load(Ordering::Acquire) { return Ok(None); }
-        match self.worker.pump_once() {
-            Ok(step) => Ok(Some(step)),
+        let recover = self.recovery_due(Instant::now())
+            && self.worker.health().sent_frames > 0
+            && self.lifecycle.keyframe_requested.swap(false, Ordering::AcqRel);
+        let result = if recover {
+            let refreshed = self.worker.refresh_keyframe();
+            self.next_recovery = Some(Instant::now() + KEYFRAME_COOLDOWN);
+            refreshed.and_then(|()| {
+                if self.lifecycle.stopped.load(Ordering::Acquire) { return Ok(None); }
+                self.worker.pump_once().map(Some)
+            })
+        } else {
+            self.worker.pump_once().map(Some)
+        };
+        match result {
+            Ok(step) => Ok(step),
             Err(error) => {
                 self.lifecycle.stopped.store(true, Ordering::Release);
                 Err(error)
@@ -610,6 +630,15 @@ impl MoonlightLaunchBroker {
                     launch.lifecycle.stopped.store(true, Ordering::Release);
                     (address, ControlPeerState::Disconnected)
                 }
+                Some(EndpointEvent::KeyframeRequested) => {
+                    if launch.control_authenticated && launch.play_acknowledged
+                        && launch.lifecycle.running.load(Ordering::Acquire)
+                    {
+                        // One outstanding request per playback, independent of ENet backlog.
+                        launch.lifecycle.keyframe_requested.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
                 Some(EndpointEvent::Input(event)) => {
                     if launch.control_authenticated && launch.play_acknowledged {
                         if let Some(input) = &self.input {
@@ -654,7 +683,7 @@ impl MoonlightLaunchBroker {
             return Ok(Some(StockVideoSession {
                 client_id: launch.client_id.clone(),
                 app_id: launch.app_id,
-                worker, lifecycle: launch.lifecycle.clone(),
+                worker, lifecycle: launch.lifecycle.clone(), next_recovery: None,
             }));
         }
         Ok(None)
@@ -1051,6 +1080,50 @@ mod tests {
             assert!(len > 32 && sent.packets > 0);
             assert_eq!(bytes[0] >> 6, 2, "RTP version");
             assert!(video.health().sent_frames > 0);
+            let prior_sequence = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
+            let prior_timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+            for _ in 1..sent.packets { client_udp.recv_from(&mut bytes).unwrap(); }
+
+            let deliver = |client: &mut rusty_enet::Host<std::net::UdpSocket>| {
+                let until = Instant::now() + Duration::from_millis(40);
+                while Instant::now() < until {
+                    let _ = client.service().unwrap();
+                    let _ = broker.poll_control_peers().unwrap();
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let owner = control_client.connected_peers_mut().next().unwrap();
+            owner.send(0, &rusty_enet::Packet::reliable(stock_control_record(&KEY, 5, 0x0302, &[0, 0]))).unwrap();
+            let mut tampered = stock_control_record(&KEY, 6, 0x0302, &[0, 0]);
+            tampered[8] ^= 1;
+            owner.send(1, &rusty_enet::Packet::reliable(tampered)).unwrap();
+            deliver(&mut control_client);
+            assert!(!video.lifecycle.keyframe_requested.load(Ordering::Acquire));
+            let owner = control_client.connected_peers_mut().next().unwrap();
+            let idr = stock_control_record(&KEY, 7, 0x0302, &[0, 0]);
+            owner.send(1, &rusty_enet::Packet::reliable(idr.clone())).unwrap();
+            owner.send(1, &rusty_enet::Packet::reliable(stock_control_record(&KEY, 8, 0x0302, &[0, 0]))).unwrap();
+            deliver(&mut control_client);
+            assert!(video.lifecycle.keyframe_requested.load(Ordering::Acquire));
+            assert!(matches!(video.pump_once().unwrap(), Some(PipelineStep::Sent { frame_index: 2, .. })));
+            let (_, source) = client_udp.recv_from(&mut bytes).unwrap();
+            assert_eq!(source.port(), video_port);
+            assert_eq!(u16::from_be_bytes(bytes[2..4].try_into().unwrap()), prior_sequence.wrapping_add(sent.packets as u16));
+            assert!(u32::from_be_bytes(bytes[4..8].try_into().unwrap()) > prior_timestamp);
+            assert_eq!(bytes[35], 2, "recovery frame carries the short header's IDR type");
+            assert!(!video.lifecycle.keyframe_requested.load(Ordering::Acquire));
+            let deadline = video.next_recovery.unwrap();
+            let owner = control_client.connected_peers_mut().next().unwrap();
+            owner.send(1, &rusty_enet::Packet::reliable(idr)).unwrap();
+            deliver(&mut control_client);
+            assert!(!video.lifecycle.keyframe_requested.load(Ordering::Acquire), "replayed requests must not restart the encoder");
+            let owner = control_client.connected_peers_mut().next().unwrap();
+            owner.send(1, &rusty_enet::Packet::reliable(stock_control_record(&KEY, 9, 0x0302, &[0, 0]))).unwrap();
+            deliver(&mut control_client);
+            assert!(video.lifecycle.keyframe_requested.load(Ordering::Acquire));
+            assert_eq!(video.next_recovery, Some(deadline));
+            assert!(!video.recovery_due(deadline - Duration::from_nanos(1)));
+            assert!(video.recovery_due(deadline));
 
             let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -1106,8 +1179,9 @@ mod tests {
             }
         }
 
+        let recovery_capture = capture.with_extension("recovery.h264");
         let mut child = ChildGuard(Command::new(binary)
-            .arg(format!("rtspenc://{address}")).arg(capture)
+            .arg(format!("rtspenc://{address}")).arg(capture).arg(&recovery_capture)
             .stdout(Stdio::inherit()).stderr(Stdio::inherit()).spawn().unwrap());
         use crate::native_video_status::{NativeVideoWorker, VideoStatus};
         let mut video_task = None;
@@ -1159,11 +1233,13 @@ mod tests {
         assert_eq!(observations.iter().filter(|event| matches!(event, VideoStatus::Started(_))).count(), 1);
         assert_eq!(observations.iter().filter(|event| matches!(event, VideoStatus::Stopped(_))).count(), 1);
         audio_task.expect("live stock audio worker").join().unwrap().unwrap();
-        let decoded = Command::new("ffmpeg").args(["-nostdin","-v","error","-xerror","-f","h264","-i"])
-            .arg(capture).args(["-frames:v","1","-pix_fmt","gray","-f","rawvideo","pipe:1"])
-            .output().unwrap();
-        assert!(decoded.status.success(), "stock IDR did not decode: {}", String::from_utf8_lossy(&decoded.stderr));
-        assert_eq!(decoded.stdout.len(), 640 * 360);
+        for frame in [capture, recovery_capture.as_path()] {
+            let decoded = Command::new("ffmpeg").args(["-nostdin","-v","error","-xerror","-f","h264","-i"])
+                .arg(frame).args(["-frames:v","1","-pix_fmt","gray","-f","rawvideo","pipe:1"])
+                .output().unwrap();
+            assert!(decoded.status.success(), "stock IDR did not decode: {}", String::from_utf8_lossy(&decoded.stderr));
+            assert_eq!(decoded.stdout.len(), 640 * 360);
+        }
         if let Some(path) = std::env::var_os("APHELION_STOCK_STATUS_RECORDS") {
             let records = observations.into_iter().map(|status| status.record(1)).collect::<Vec<_>>();
             std::fs::write(path, records.join("\n") + "\n").unwrap();

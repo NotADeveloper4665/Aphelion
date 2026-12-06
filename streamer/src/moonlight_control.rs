@@ -1,7 +1,7 @@
 //! ENet transport admission for the stock Moonlight control socket.
 //! An ENet connection is not permission to inject input. Only the launch peer
 //! and its short-lived connection token are admitted. Modern encrypted startup
-//! is verified here; input and other control payloads are not dispatched.
+//! is verified here before input or playback recovery can be dispatched.
 
 use std::{io, net::{IpAddr, SocketAddr, UdpSocket}, num::NonZeroU32};
 
@@ -17,6 +17,7 @@ use crate::{
 
 const MOONLIGHT_CONTROL_CHANNELS: usize = 0x30;
 const GENERIC_CHANNEL: u8 = 0x00;
+const URGENT_CHANNEL: u8 = 0x01;
 const MAX_CONTROL_PEERS: usize = 4;
 const MAX_PACKET_BYTES: usize = 4096;
 const MAX_PENDING_BYTES: usize = 32 * 1024;
@@ -25,6 +26,7 @@ pub(crate) enum EndpointEvent {
     Admitted(SocketAddr),
     StartupAuthenticated(SocketAddr),
     Input(InputEvent),
+    KeyframeRequested,
     Disconnected(SocketAddr),
     Rejected,
 }
@@ -107,6 +109,11 @@ impl ControlEndpoint {
                             return Ok(Some(EndpointEvent::Input(event)));
                         }
                         continue;
+                    }
+                    if matches!(self.startup, Startup::Authenticated)
+                        && channel_id == URGENT_CHANNEL && message == StartupMessage::RequestIdr
+                    {
+                        return Ok(Some(EndpointEvent::KeyframeRequested));
                     }
                     if channel_id != GENERIC_CHANNEL { continue; }
                     match (self.startup, message) {
