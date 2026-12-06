@@ -96,6 +96,41 @@ impl MoonlightDiscovery {
         listener.serve_once(|request, _, _| self.route(request, https_port, active_app))
     }
 
+    pub(crate) fn public_server_info(&self, request: HttpRequest, https_port: NonZeroU16) -> HttpResponse {
+        if request.query_parameters().is_err() {
+            return HttpResponse::xml(HttpStatus::BadRequest, "<root status_code=\"400\"/>");
+        }
+        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><root status_code=\"200\">");
+        // Plain HTTP does not determine paired status or expose another client's active app.
+        self.write_server_info(&mut xml, https_port, false, None);
+        xml.push_str("</root>");
+        HttpResponse::xml(HttpStatus::Ok, xml.into_bytes())
+    }
+
+    fn write_server_info(
+        &self, xml: &mut String, https_port: NonZeroU16, paired: bool, active_app: Option<AppId>,
+    ) {
+        element(xml, "hostname", &self.hostname);
+        let id = self.host_id;
+        let uuid = format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            id >> 96, (id >> 80) & 0xffff, (id >> 64) & 0xffff, (id >> 48) & 0xffff,
+            id & 0xffff_ffff_ffff,
+        );
+        element(xml, "uniqueid", &uuid);
+        // GameStream wire compatibility versions, not the Aphelion release number.
+        element(xml, "appversion", "7.1.431.-1");
+        element(xml, "GfeVersion", "3.23.0.74");
+        element(xml, "HttpsPort", &https_port.to_string());
+        element(xml, "mac", "00:00:00:00:00:00");
+        element(xml, "PairStatus", if paired { "1" } else { "0" });
+        element(xml, "ServerCodecModeSupport", "1"); // H.264 only.
+        let current = active_app.map_or(0, |app| app.0);
+        element(xml, "currentgame", &current.to_string());
+        let state = if current == 0 { "APHELION_SERVER_FREE" } else { "APHELION_SERVER_BUSY" };
+        element(xml, "state", state);
+    }
+
     fn route(
         &self,
         request: HttpRequest,
@@ -121,27 +156,7 @@ impl MoonlightDiscovery {
 
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><root status_code=\"200\">");
         if request.path == "/serverinfo" {
-            element(&mut xml, "hostname", &self.hostname);
-            let id = self.host_id;
-            let uuid = format!(
-                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-                id >> 96, (id >> 80) & 0xffff, (id >> 64) & 0xffff, (id >> 48) & 0xffff,
-                id & 0xffff_ffff_ffff,
-            );
-            element(&mut xml, "uniqueid", &uuid);
-            // GameStream wire compatibility versions, not the Aphelion release number.
-            element(&mut xml, "appversion", "7.1.431.-1");
-            element(&mut xml, "GfeVersion", "3.23.0.74");
-            element(&mut xml, "HttpsPort", &https_port.to_string());
-            element(&mut xml, "mac", "00:00:00:00:00:00");
-            // The paired listener proved possession of a currently authorized key.
-            // Neither the request's uniqueid nor another query field sets PairStatus.
-            element(&mut xml, "PairStatus", "1");
-            element(&mut xml, "ServerCodecModeSupport", "1"); // H.264 only.
-            let current = active_app().map_or(0, |app| app.0);
-            element(&mut xml, "currentgame", &current.to_string());
-            let state = if current == 0 { "APHELION_SERVER_FREE" } else { "APHELION_SERVER_BUSY" };
-            element(&mut xml, "state", state);
+            self.write_server_info(&mut xml, https_port, true, active_app());
         } else {
             for app in &self.apps {
                 xml.push_str("<App>");

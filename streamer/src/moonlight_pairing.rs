@@ -491,12 +491,15 @@ mod tests {
         let cert = PairingEndpointResponse::handle(&mut transaction,
             PairingEndpointRequest::parse_query("phrase=getservercert&salt=ignored").unwrap());
         assert_eq!(cert.status_code, 200);
-        assert!(cert.xml.contains(&hex(SERVER_CERT)));
+        let wire_certificate = field(&cert.xml, "plaincert");
+        let (label, der) = pem_rfc7468::decode_vec(&wire_certificate).unwrap();
+        assert_eq!(label, "CERTIFICATE");
+        assert_eq!(der, SERVER_CERT);
         assert!(cert.paired_client.is_none());
 
         let client_challenge = [0x45; CHALLENGE_BYTES];
         let encrypted = encrypt_pairing_blocks(key.expose_for_crypto(), &client_challenge).unwrap();
-        let query = format!("phrase=clientchallenge&clientchallenge={}", hex(&encrypted));
+        let query = format!("clientchallenge={}", hex(&encrypted));
         let challenge = PairingEndpointResponse::handle(&mut transaction, PairingEndpointRequest::parse_query(&query).unwrap());
         assert!(challenge.paired_client.is_none());
         let challenge_response = decrypt_pairing_blocks(key.expose_for_crypto(), &field(&challenge.xml, "challengeresponse")).unwrap();
@@ -509,7 +512,7 @@ mod tests {
         transcript.extend_from_slice(&client_cert_signature);
         transcript.extend_from_slice(&client_secret);
         let encrypted_hash = encrypt_pairing_blocks(key.expose_for_crypto(), &Sha256::digest(transcript)).unwrap();
-        let query = format!("phrase=serverchallengeresp&serverchallengeresp={}", hex(&encrypted_hash));
+        let query = format!("serverchallengeresp={}", hex(&encrypted_hash));
         let server_response = PairingEndpointResponse::handle(&mut transaction, PairingEndpointRequest::parse_query(&query).unwrap());
         assert!(server_response.xml.contains("<pairingsecret>"));
         assert!(server_response.paired_client.is_none());
@@ -518,7 +521,7 @@ mod tests {
         let signature = client_signer.sign(&client_secret);
         let mut proof = client_secret.to_vec();
         proof.extend_from_slice(&signature.to_bytes());
-        let query = format!("phrase=clientpairingsecret&clientpairingsecret={}", hex(&proof));
+        let query = format!("clientpairingsecret={}", hex(&proof));
         let final_response = PairingEndpointResponse::handle(&mut transaction, PairingEndpointRequest::parse_query(&query).unwrap());
         assert_eq!(final_response.status_code, 200);
         let paired = final_response.paired_client.unwrap();
