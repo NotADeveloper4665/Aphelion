@@ -297,7 +297,7 @@ fn map_io(error: io::Error) -> TlsHttpError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const SERVER_CERT: &[u8] = include_bytes!("../tests/fixtures/server-cert.der");
@@ -305,17 +305,20 @@ mod tests {
     const CLIENT_KEY: &[u8] = include_bytes!("../tests/fixtures/client-key.der");
 
     #[derive(Debug)]
-    struct TestServerCertVerifier;
+    pub(crate) struct TestServerCertVerifier(pub(crate) CertificateDer<'static>);
 
     impl rustls::client::danger::ServerCertVerifier for TestServerCertVerifier {
         fn verify_server_cert(
             &self,
-            _end_entity: &CertificateDer<'_>,
+            end_entity: &CertificateDer<'_>,
             _intermediates: &[CertificateDer<'_>],
             _server_name: &rustls::pki_types::ServerName<'_>,
             _ocsp_response: &[u8],
             _now: rustls::pki_types::UnixTime,
         ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            if end_entity != &self.0 {
+                return Err(CertificateError::UnknownIssuer.into());
+            }
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         }
 
@@ -379,7 +382,7 @@ mod tests {
             .with_no_client_auth();
         client_config
             .dangerous()
-            .set_certificate_verifier(Arc::new(TestServerCertVerifier));
+            .set_certificate_verifier(Arc::new(TestServerCertVerifier(CertificateDer::from(SERVER_CERT.to_vec()))));
         let listener = TlsHttpListener::bind("127.0.0.1:0", SERVER_CERT, SERVER_KEY).unwrap();
         let address = listener.local_addr().unwrap();
         let serving = thread::spawn(move || {
@@ -454,7 +457,7 @@ mod tests {
         ) {
             let builder = ClientConfig::builder_with_protocol_versions(&[version])
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(TestServerCertVerifier));
+                .with_custom_certificate_verifier(Arc::new(TestServerCertVerifier(CertificateDer::from(SERVER_CERT.to_vec()))));
             let config = match identity {
                 Some((cert, key)) => builder.with_client_auth_cert(
                     vec![CertificateDer::from(cert.to_vec())],
