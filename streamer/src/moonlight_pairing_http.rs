@@ -44,7 +44,16 @@ impl PairingEndpointRequest {
                 _ => {}
             }
         }
-        let phrase = phrase.ok_or(PairingEndpointError::MissingPhrase)?;
+        // Stock Moonlight uses phrase=getservercert/pairchallenge, but sends
+        // the three proof messages as bare query keys without a phrase field.
+        let phrase = match (phrase, payloads.as_slice()) {
+            (Some(phrase), _) => phrase,
+            (None, [("clientchallenge", _)]) => PairingPhrase::ClientChallenge,
+            (None, [("serverchallengeresp", _)]) => PairingPhrase::ServerChallengeResponse,
+            (None, [("clientpairingsecret", _)]) => PairingPhrase::ClientPairingSecret,
+            (None, []) => return Err(PairingEndpointError::MissingPhrase),
+            (None, _) => return Err(PairingEndpointError::UnexpectedPayload),
+        };
         let expected = match phrase {
             PairingPhrase::GetServerCert | PairingPhrase::PairChallenge => None,
             PairingPhrase::ClientChallenge => Some("clientchallenge"),
@@ -60,6 +69,10 @@ impl PairingEndpointRequest {
         };
         Ok(Self { phrase, payload })
     }
+
+    pub(crate) fn is_pair_confirmation(&self) -> bool {
+        self.phrase == PairingPhrase::PairChallenge
+    }
 }
 
 pub struct PairingEndpointResponse {
@@ -69,16 +82,20 @@ pub struct PairingEndpointResponse {
     pub paired_client: Option<PairedClient>,
 }
 impl PairingEndpointResponse {
-    /// Moonlight's pairchallenge preflight is an unauthenticated readiness probe.
-    pub fn pair_challenge() -> Self {
-        Self { status_code: 200, xml: response_xml(200, true, None), paired_client: None }
+    pub(crate) fn pair_confirmation(authenticated: bool) -> Self {
+        let status_code = if authenticated { 200 } else { 403 };
+        Self { status_code, xml: response_xml(status_code, authenticated, None), paired_client: None }
     }
 
     pub fn handle(transaction: &mut MoonlightPairingTransaction, request: PairingEndpointRequest) -> Self {
         let result: Result<(Option<(&'static str, Vec<u8>)>, Option<PairedClient>), PairingError> =
             match request.phrase {
-                PairingPhrase::GetServerCert => transaction.get_server_certificate().map(|cert| (Some(("plaincert", cert)), None)),
-                PairingPhrase::PairChallenge => Ok((None, None)),
+                PairingPhrase::GetServerCert => transaction.get_server_certificate().and_then(|cert| {
+                    let pem = pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, &cert)
+                        .map_err(|_| PairingError::InvalidCertificate)?;
+                    Ok((Some(("plaincert", pem.into_bytes())), None))
+                }),
+                PairingPhrase::PairChallenge => return Self::pair_confirmation(false),
                 PairingPhrase::ClientChallenge => transaction.client_challenge(request.payload.as_deref().expect("parser enforces payload"))
                     .map(|value| (Some(("challengeresponse", value)), None)),
                 PairingPhrase::ServerChallengeResponse => transaction.server_challenge_response(request.payload.as_deref().expect("parser enforces payload"))
@@ -137,6 +154,12 @@ mod tests {
         assert_eq!(PairingEndpointRequest::parse_query("phrase=clientchallenge&clientchallenge=00aF").unwrap().payload, Some(vec![0, 0xaf]));
         assert_eq!(PairingEndpointRequest::parse_query("?phrase=serverchallengeresp&serverchallengeresp=0102").unwrap().payload, Some(vec![1, 2]));
         assert_eq!(PairingEndpointRequest::parse_query("phrase=clientpairingsecret&clientpairingsecret=ff").unwrap().payload, Some(vec![255]));
+        for key in ["clientchallenge", "serverchallengeresp", "clientpairingsecret"] {
+            assert_eq!(PairingEndpointRequest::parse_query(&format!("{key}=abcd")).unwrap(),
+                       PairingEndpointRequest::parse_query(&format!("phrase={key}&{key}=abcd")).unwrap());
+        }
+        assert_eq!(PairingEndpointRequest::parse_query("clientchallenge=00&clientpairingsecret=ff"),
+                   Err(PairingEndpointError::UnexpectedPayload));
     }
     #[test]
     fn rejects_ambiguous_malformed_and_oversized_queries() {

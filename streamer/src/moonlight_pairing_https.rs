@@ -182,7 +182,8 @@ mod tests {
         let response = request_task.join().unwrap();
         assert_eq!(response.status, HttpStatus::Ok);
         let xml = String::from_utf8(response.body).unwrap();
-        assert!(xml.contains(&hex(SERVER_CERT)));
+        let pem = pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, SERVER_CERT).unwrap();
+        assert!(xml.contains(&format!("<plaincert>{}</plaincert>", hex(pem.as_bytes()))));
         assert!(service.pending_requests().unwrap().is_empty());
     }
 

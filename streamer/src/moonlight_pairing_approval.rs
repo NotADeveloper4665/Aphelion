@@ -18,7 +18,7 @@ impl std::fmt::Display for PendingPairingError {
         match self {
             Self::InvalidIdentity => f.write_str("pending Moonlight client identity is invalid"),
             Self::InvalidSalt => f.write_str("Moonlight pairing salt must be 16 bytes encoded as 32 hex digits"),
-            Self::InvalidCertificateEncoding => f.write_str("Moonlight client certificate is not valid hexadecimal DER"),
+            Self::InvalidCertificateEncoding => f.write_str("Moonlight client certificate is not a hex-encoded PEM or DER certificate"),
             Self::PayloadTooLarge => f.write_str("pending Moonlight client certificate exceeds the configured size limit"),
             Self::Expired => f.write_str("Moonlight pairing request expired before operator approval"),
             Self::Transaction(error) => write!(f, "cannot begin approved Moonlight pairing: {error}"),
@@ -50,10 +50,22 @@ impl PendingMoonlightPairing {
         if client_certificate_hex.len() > MAX_CERTIFICATE_BYTES * 2 {
             return Err(PendingPairingError::PayloadTooLarge);
         }
-        let client_certificate_der = decode_hex(client_certificate_hex)
+        let wire_certificate = decode_hex(client_certificate_hex)
             .map_err(|_| PendingPairingError::InvalidCertificateEncoding)?;
-        if client_certificate_der.is_empty() || client_certificate_der.len() > MAX_CERTIFICATE_BYTES {
-            return Err(PendingPairingError::PayloadTooLarge);
+        let client_certificate_der = if wire_certificate.starts_with(b"-----BEGIN ") {
+            let (label, der) = pem_rfc7468::decode_vec(&wire_certificate)
+                .map_err(|_| PendingPairingError::InvalidCertificateEncoding)?;
+            if label != "CERTIFICATE" {
+                return Err(PendingPairingError::InvalidCertificateEncoding);
+            }
+            der
+        } else {
+            wire_certificate
+        };
+        let (remaining, _) = x509_parser::parse_x509_certificate(&client_certificate_der)
+            .map_err(|_| PendingPairingError::InvalidCertificateEncoding)?;
+        if !remaining.is_empty() {
+            return Err(PendingPairingError::InvalidCertificateEncoding);
         }
         Ok(Self { client_id, client_name, salt, client_certificate_der, created_at: Instant::now() })
     }
@@ -117,6 +129,16 @@ mod tests {
         assert!(!pending.is_expired());
         let mut transaction = pending.approve("0427", SERVER_CERT, SERVER_KEY).unwrap();
         assert_eq!(transaction.get_server_certificate().unwrap(), SERVER_CERT);
+    }
+
+    #[test]
+    fn stock_client_pem_is_normalized_to_the_exact_der_certificate() {
+        let pem = pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, CLIENT_CERT).unwrap();
+        let pending = PendingMoonlightPairing::new("id", "Phone", &hex(&[0; 16]), &hex(pem.as_bytes())).unwrap();
+        assert_eq!(pending.client_certificate_der, CLIENT_CERT);
+        let bad_label = pem.replace("CERTIFICATE", "PUBLIC KEY");
+        assert_eq!(PendingMoonlightPairing::new("id", "Phone", &hex(&[0; 16]), &hex(bad_label.as_bytes())).err(),
+                   Some(PendingPairingError::InvalidCertificateEncoding));
     }
 
     #[test]

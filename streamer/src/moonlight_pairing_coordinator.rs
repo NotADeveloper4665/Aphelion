@@ -118,11 +118,11 @@ impl MoonlightPairingCoordinator {
         self.expire_old_requests();
         if query.len() > 64 * 1024 { return Err(PairingCoordinatorError::Endpoint(PairingEndpointError::QueryTooLarge)); }
         let parameters = parse_query(query.trim_start_matches('?'))?;
-        let phrase = field(&parameters, "phrase").ok_or(PairingCoordinatorError::MissingParameter("phrase"))?;
-        if phrase == "pairchallenge" {
-            return Ok(PairingAction::Response(PairingEndpointResponse::pair_challenge()));
+        let endpoint = PairingEndpointRequest::parse_query(query)?;
+        if endpoint.is_pair_confirmation() {
+            return Ok(PairingAction::Response(PairingEndpointResponse::pair_confirmation(false)));
         }
-        if phrase == "getservercert" {
+        if field(&parameters, "phrase") == Some("getservercert") {
             return self.begin_pairing(&parameters);
         }
 
@@ -134,12 +134,6 @@ impl MoonlightPairingCoordinator {
                 paired_client: None,
             }));
         };
-        let endpoint = PairingEndpointRequest::parse_query(query)?;
-        // The transaction is keyed by the uniqueid from this query, so malformed routing
-        // parameters can never select a different client's PIN/session state.
-        if field(&parameters, "uniqueid") != Some(client_id) {
-            return Err(PairingCoordinatorError::MissingParameter("uniqueid"));
-        }
         let response = PairingEndpointResponse::handle(&mut active.transaction, endpoint);
         if let Some(client) = response.paired_client.as_ref() {
             self.store.authorize_client(client)?;
@@ -271,7 +265,8 @@ mod tests {
 
         let cert_response = coordinator.approve(&pending.approval_id, "0427").unwrap();
         assert_eq!(cert_response.status_code, 200);
-        assert!(cert_response.xml.contains(&hex(SERVER_CERT)));
+        let pem = pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, SERVER_CERT).unwrap();
+        assert!(cert_response.xml.contains(&format!("<plaincert>{}</plaincert>", hex(pem.as_bytes()))));
         assert!(coordinator.pending_requests().is_empty());
         assert!(!coordinator.is_client_authorized("phone-uuid", CLIENT_CERT).unwrap());
     }
@@ -294,13 +289,14 @@ mod tests {
     }
 
     #[test]
-    fn pairing_challenge_preflight_does_not_allocate_approval_state() {
+    fn unauthenticated_pair_confirmation_is_denied_without_allocating_state() {
         let dir = TestDir::new();
         let store = MoonlightPairingStore::open(&dir.0).unwrap();
         store.save_server_identity(SERVER_CERT, SERVER_KEY).unwrap();
         let mut coordinator = MoonlightPairingCoordinator::open(store).unwrap();
-        let PairingAction::Response(response) = coordinator.handle_pair_query("phrase=pairchallenge").unwrap() else { panic!("probe should get immediate response"); };
-        assert!(response.xml.contains("<paired>1</paired>"));
+        let PairingAction::Response(response) = coordinator.handle_pair_query("phrase=pairchallenge").unwrap() else { panic!("confirmation should be denied immediately"); };
+        assert_eq!(response.status_code, 403);
+        assert!(response.xml.contains("<paired>0</paired>"));
         assert!(coordinator.pending_requests().is_empty());
     }
 }

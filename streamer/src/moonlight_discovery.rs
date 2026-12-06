@@ -5,6 +5,7 @@ use std::{fmt::Write, net::SocketAddr, num::NonZeroU16};
 
 use crate::{
     http::HttpRequest,
+    moonlight_pairing_http::{PairingEndpointRequest, PairingEndpointResponse},
     tls_http::{HttpResponse, HttpStatus, PairedTlsHttpListener, TlsHttpError},
 };
 
@@ -101,6 +102,16 @@ impl MoonlightDiscovery {
         https_port: NonZeroU16,
         active_app: impl FnOnce() -> Option<AppId>,
     ) -> HttpResponse {
+        if request.path == "/pair" {
+            let confirmation = request.query.as_deref()
+                .and_then(|query| PairingEndpointRequest::parse_query(query).ok())
+                .is_some_and(|pair| pair.is_pair_confirmation());
+            return if confirmation {
+                HttpResponse::xml(HttpStatus::Ok, PairingEndpointResponse::pair_confirmation(true).xml)
+            } else {
+                HttpResponse::xml(HttpStatus::BadRequest, "<root status_code=\"400\"><paired>0</paired></root>")
+            };
+        }
         if !matches!(request.path.as_str(), "/serverinfo" | "/applist") {
             return HttpResponse::xml(HttpStatus::NotFound, "<root status_code=\"404\"/>");
         }

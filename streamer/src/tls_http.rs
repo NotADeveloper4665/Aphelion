@@ -437,19 +437,20 @@ mod tests {
                 (Some((SERVER_CERT, SERVER_KEY)), false),
                 (None, false),
             ] {
-                exchange(&listener, version, identity, allowed, false);
-                exchange(&listener, version, identity, allowed, true);
+                for path in ["/launch?uniqueid=claimed-id", "/applist", "/pair?phrase=pairchallenge"] {
+                    exchange(&listener, version, identity, allowed, path);
+                }
             }
         }
         assert!(store.remove_client("stored-id").unwrap());
-        exchange(&listener, &rustls::version::TLS13, Some((CLIENT_CERT, CLIENT_KEY)), false, true);
+        exchange(&listener, &rustls::version::TLS13, Some((CLIENT_CERT, CLIENT_KEY)), false, "/pair?phrase=pairchallenge");
 
         fn exchange(
             listener: &Arc<PairedTlsHttpListener>,
             version: &'static rustls::SupportedProtocolVersion,
             identity: Option<(&[u8], &[u8])>,
             allowed: bool,
-            discovery: bool,
+            path: &'static str,
         ) {
             let builder = ClientConfig::builder_with_protocol_versions(&[version])
                 .dangerous()
@@ -467,7 +468,7 @@ mod tests {
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let listener = listener.clone();
             let serving = thread::spawn(move || {
-                if discovery {
+                if !path.starts_with("/launch") {
                     use crate::moonlight_discovery::{AppId, DiscoveryApp, MoonlightDiscovery};
                     MoonlightDiscovery::new(1, "Aphelion".into(), vec![DiscoveryApp {
                         id: AppId::new(7).unwrap(), title: "Desktop & Games".into(),
@@ -487,16 +488,17 @@ mod tests {
             let name = ServerName::try_from("localhost").unwrap();
             let mut stream = StreamOwned::new(ClientConnection::new(Arc::new(config), name).unwrap(), socket);
             let mut response = Vec::new();
-            let path = if discovery { "/applist" } else { "/launch" };
-            let request = format!("GET {path}?uniqueid=claimed-id HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
             let result = stream.write_all(request.as_bytes())
                 .and_then(|_| stream.read_to_end(&mut response));
             assert_eq!(serving.join().unwrap().is_ok(), allowed);
             assert_eq!(result.is_ok(), allowed);
             assert_eq!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), allowed);
-            if allowed && discovery {
+            if allowed && path == "/applist" {
                 let xml = std::str::from_utf8(&response).unwrap();
                 assert!(xml.contains("<App><AppTitle>Desktop &amp; Games</AppTitle><ID>7</ID><IsHdrSupported>0</IsHdrSupported></App>"));
+            } else if allowed && path.starts_with("/pair?") {
+                assert!(std::str::from_utf8(&response).unwrap().contains("<paired>1</paired>"));
             }
         }
     }
