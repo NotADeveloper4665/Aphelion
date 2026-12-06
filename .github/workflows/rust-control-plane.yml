@@ -101,8 +101,9 @@ jobs:
             echo "::notice::No virtual DRM render node; native private KDE playback was not verified"
             exit 0
           fi
-          sudo apt-get install --no-install-recommends -y kwin-wayland plasma-workspace xwayland libegl-mesa0
+          sudo apt-get install --no-install-recommends -y kwin-wayland plasma-workspace plasma-desktop xwayland libegl-mesa0
           devices=()
+          virtual_card=""
           for node in /dev/dri/card* /dev/dri/renderD*; do
             [[ -c "$node" ]] || continue
             sysdev="/sys/class/drm/${node##*/}/device"
@@ -112,6 +113,7 @@ jobs:
             if [[ "${resolved##*/}" == vgem* || "${driver##*/}" == vgem || "${module##*/}" == vgem ]] ||
                 grep -Fxq 'DRIVER=vgem' "$sysdev/uevent" 2>/dev/null; then
               devices+=("$node")
+              [[ "$node" == /dev/dri/card* ]] && virtual_card="$node"
             fi
           done
           if (("${#devices[@]}" == 0)); then
@@ -120,6 +122,11 @@ jobs:
           fi
           # Only the disposable test VM's vgem nodes, including KWin's card node.
           sudo chmod a+rw "${devices[@]}"
+          # KWin 6.6's older-libdrm CI fallback probes card1. Alias only
+          # the validated virtual card and never replace an existing node.
+          if [[ -n "$virtual_card" && ! -e /dev/dri/card1 && ! -L /dev/dri/card1 ]]; then
+            sudo ln -s "$virtual_card" /dev/dri/card1
+          fi
           LIBGL_ALWAYS_SOFTWARE=1 timeout --kill-after=5s 110s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" kde
       - name: Install isolated mDNS test dependencies
         run: sudo apt-get install --no-install-recommends -y avahi-daemon avahi-utils tcpdump python3-scapy
