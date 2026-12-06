@@ -5,6 +5,9 @@ mod portal;
 #[cfg(target_os = "linux")]
 #[path = "aphelion_video_host/mdns.rs"]
 mod mdns;
+#[cfg(target_os = "linux")]
+#[path = "aphelion_video_host/dmabuf_probe.rs"]
+mod dmabuf_probe;
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -48,6 +51,7 @@ mod linux {
     const USAGE: &str = concat!(
         "aphelion-video-host init STATE_DIR CERT.der KEY.pkcs8.der\n",
         "aphelion-video-host probe-nvenc\n",
+        "aphelion-video-host probe-dmabuf-nvenc\n",
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=nvenc]\n",
         "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
@@ -98,6 +102,7 @@ mod linux {
                 println!("NVENC produced an H.264 IDR at 128x128 and 30 FPS");
                 Ok(())
             }
+            [cmd] if cmd == "probe-dmabuf-nvenc" => probe_dmabuf_nvenc(),
             [cmd, state, cert, key] if cmd == "init" => initialize(state.as_ref(), cert.as_ref(), key.as_ref()),
             [cmd, state, ip, http, https, node, tail @ ..] if cmd == "serve" && tail.len() <= 1 => {
                 let ip = ip.parse()?;
@@ -163,6 +168,20 @@ mod linux {
         backend.verify_device().map_err(|error| io::Error::other(format!(
             "selected NVIDIA NVENC H.264 encoder is unavailable; check FFmpeg NVENC support and the NVIDIA driver: {error}"
         )).into())
+    }
+
+    fn probe_dmabuf_nvenc() -> Result<(), ErrorBox> {
+        let stopping = stop_flag()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let grant = runtime.block_on(super::portal::Grant::authorize(stopping.clone()))
+            .map_err(|e| io::Error::other(format!("desktop authorization failed: {e}")))?;
+        let provider = grant.remote_provider(runtime.handle().clone());
+        let result = provider().and_then(|remote| super::dmabuf_probe::run(grant.node(), remote, &stopping));
+        runtime.block_on(grant.close());
+        let evidence = result?;
+        println!("Observed {} DMA-BUF imports, no reported CPU-copy fallback, and {} bytes of NVENC H.264 with IDR and delta output",
+            evidence.imports, evidence.encoded_bytes);
+        Ok(())
     }
 
     fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool, video_encoder: H264Backend, mdns_scope: Option<Scope>) -> Result<(), ErrorBox> {

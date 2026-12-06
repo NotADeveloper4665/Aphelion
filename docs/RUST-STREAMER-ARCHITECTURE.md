@@ -37,6 +37,32 @@ Capture output must describe pixel format, width, height, plane offsets/strides,
 
 One capture source may fan out to multiple session encoders only while retained references keep the underlying frame alive. Each session's encoder owns its own profile and state until concurrent profile support is measured. Queue capacity and stale-frame behavior are configurable and reported; old frames may be discarded only at a documented boundary and never while an encoder still owns them.
 
+### Pascal capture/encode evidence gate
+
+`aphelion-video-host probe-nvenc` uses generated frames; it does not capture the desktop.
+For the separate opt-in capture candidate, run the following from the repository inside
+a local KDE Wayland graphical session on the target GPU:
+
+```sh
+cargo run -p aphelion-streamer --bin aphelion-video-host -- probe-dmabuf-nvenc
+```
+
+Select a screen or window in the normal KDE chooser and keep changing its contents
+while the probe runs. This captures 12 buffers with GStreamer 1.28's PipeWire DMA-DRM
+caps, EGL/GL import, GL GPU conversion, and CUDA-mode `nvh264enc`. The raw frames
+never cross the Rust subprocess pipes; only encoded H.264 does. The probe captures
+nothing to disk, binds no ports, and closes the grant even on errors. It requires
+a complete import trace, rejects any reported CPU fallback, and independently checks
+the Annex-B output for all 12 access units and startup/delta pictures. An unsupported
+compositor/GPU/modifier, an unknown or missing trace, or a stalled pipeline is a failure,
+not a switch to the existing path. No existing serve path is changed by the probe.
+
+These diagnostics depend on known GStreamer 1.28 upload and NVENC trace messages.
+They establish short-run evidence, not a production fallback policy, pixel-correctness
+proof, a hard VRAM baseline, or a latency/parity result. Before enabling the candidate
+for serving, establish repeatable buffer teardown, encoded picture correctness,
+per-frame timing, and a no-fallback check that does not depend on debug text.
+
 ## Encoder contract
 
 `EncodedAccessUnit` is the boundary between encoding and network adaptation. It contains:
