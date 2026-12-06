@@ -103,8 +103,14 @@ jobs:
           devices=()
           for node in /dev/dri/card* /dev/dri/renderD*; do
             [[ -c "$node" ]] || continue
-            driver="$(readlink -f "/sys/class/drm/${node##*/}/device/driver" || true)"
-            [[ "${driver##*/}" == vgem ]] && devices+=("$node")
+            sysdev="/sys/class/drm/${node##*/}/device"
+            resolved="$(readlink -f "$sysdev" || true)"
+            driver="$(readlink -f "$sysdev/driver" || true)"
+            module="$(readlink -f "$sysdev/driver/module" || true)"
+            if [[ "${resolved##*/}" == vgem* || "${driver##*/}" == vgem || "${module##*/}" == vgem ]] ||
+                grep -Fxq 'DRIVER=vgem' "$sysdev/uevent" 2>/dev/null; then
+              devices+=("$node")
+            fi
           done
           if (("${#devices[@]}" == 0)); then
             echo "::notice::No vgem-owned DRM nodes; native private KDE playback was not verified"
