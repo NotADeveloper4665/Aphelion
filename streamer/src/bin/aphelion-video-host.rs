@@ -57,8 +57,9 @@ mod linux {
         "aphelion-video-host probe-nvenc\n",
         "aphelion-video-host pair-phrase STATE_DIR\n",
         "aphelion-video-host probe-dmabuf-nvenc\n",
+        "aphelion-video-host probe-kde-dmabuf-nvenc\n",
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=software|nvenc|gst-nvenc|gst-x264] [--phrase-pair]\n",
-        "aphelion-video-host serve-kde STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT --encoder=gst-nvenc|gst-x264 [--input] [--phrase-pair]\n",
+        "aphelion-video-host serve-kde STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT --encoder=gst-nvenc|gst-x264 [--input] [--kde-audio] [--phrase-pair]\n",
         "aphelion-video-host serve-xvfb STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT X11_DISPLAY --encoder=gst-nvenc|gst-x264 [--phrase-pair]\n",
         "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc] [--phrase-pair]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
@@ -105,6 +106,12 @@ mod linux {
         }
         let input = input_count == 1;
         if input { args.retain(|arg| arg != "--input"); }
+        let private_audio_count = args.iter().filter(|arg| arg.as_str() == "--kde-audio").count();
+        if private_audio_count > 1 || (private_audio_count == 1 && args.first().map(String::as_str) != Some("serve-kde")) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--kde-audio requires the isolated KDE launcher").into());
+        }
+        let private_audio = private_audio_count == 1;
+        if private_audio { args.retain(|arg| arg != "--kde-audio"); }
         let audio = if args.len() >= 2 && args[args.len() - 2] == "--audio-pulse" {
             if !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal")) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--audio-pulse is only valid for serving").into());
@@ -121,6 +128,7 @@ mod linux {
                 Ok(())
             }
             [cmd] if cmd == "probe-dmabuf-nvenc" => probe_dmabuf_nvenc(),
+            [cmd] if cmd == "probe-kde-dmabuf-nvenc" => probe_kde_dmabuf_nvenc(),
             [cmd, state] if cmd == "pair-phrase" => {
                 let phrase = MoonlightPairingStore::open(state)?.headless_pair_phrase()?;
                 println!("{}", phrase.as_str());
@@ -159,7 +167,7 @@ mod linux {
             [cmd, state, ip, http, https] if cmd == "serve-kde" => {
                 let encoder = gst_encoder.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
                     "private KDE requires --encoder=gst-nvenc or --encoder=gst-x264"))?;
-                serve_kde(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, encoder, input, phrase_pairing)
+                serve_kde(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, encoder, input, phrase_pairing, private_audio)
             }
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
                 let ip = ip.parse()?;
@@ -228,14 +236,38 @@ mod linux {
         Ok(())
     }
 
+    fn probe_kde_dmabuf_nvenc() -> Result<(), ErrorBox> {
+        let stopping = stop_flag()?;
+        let desktop = super::private_kde::PrivateKde::start(stopping.clone(), false)?;
+        let evidence = super::dmabuf_probe::run_private(desktop.node, &stopping)?;
+        println!("Private KDE: observed {} DMA-BUF imports and {} bytes of NVENC H.264; no CPU-copy fallback was reported",
+            evidence.imports, evidence.encoded_bytes);
+        Ok(())
+    }
+
+    fn private_kde_audio_source() -> io::Result<String> {
+        use std::os::unix::fs::FileTypeExt;
+        let root = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| io::Error::other("private KDE runtime is missing"))?;
+        let socket = Path::new(&root).join("pulse/native");
+        let mut server = std::ffi::OsString::from("unix:");
+        server.push(&socket);
+        if std::env::var_os("PULSE_SERVER").as_deref() != Some(server.as_os_str())
+            || !fs::symlink_metadata(&socket)?.file_type().is_socket()
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "private KDE audio must use its own PulseAudio socket"));
+        }
+        Ok(String::from("aphelion_kde.monitor"))
+    }
+
     fn serve_kde(state: &Path, ip: IpAddr, http: u16, https: u16,
-        encoder: GstEncoder, input: bool, phrase_pairing: bool) -> Result<(), ErrorBox> {
+        encoder: GstEncoder, input: bool, phrase_pairing: bool, private_audio: bool) -> Result<(), ErrorBox> {
         let stopping = stop_flag()?;
         let mut desktop = super::private_kde::PrivateKde::start(stopping.clone(), input)?;
         let source = GstInput::KwinPipeWire(desktop.node);
         encoder.validate_plugins(&source)?;
         let input = desktop.input.take();
-        let result = serve(state, ip, http, https, stopping, None, H264Backend::Software,
+        let audio = private_audio.then(private_kde_audio_source).transpose()?;
+        let result = serve(state, ip, http, https, stopping, audio, H264Backend::Software,
             phrase_pairing, None, move |broker, app| {
                 let broker = broker.with_headless_encoder(app, source, encoder)?;
                 match input {

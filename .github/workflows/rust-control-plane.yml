@@ -79,7 +79,7 @@ jobs:
             echo "::notice::No virtual DRM render node; native private KDE playback was not verified"
             exit 0
           fi
-          sudo apt-get install --no-install-recommends -y kwin-wayland plasma-workspace plasma-desktop xwayland libegl-mesa0
+          sudo apt-get install --no-install-recommends -y kwin-wayland plasma-workspace plasma-desktop xwayland libegl-mesa0 pipewire-pulse pulseaudio-utils
           devices=()
           virtual_card=""
           for node in /dev/dri/card* /dev/dri/renderD*; do
@@ -105,7 +105,9 @@ jobs:
           if [[ -n "$virtual_card" && ! -e /dev/dri/card1 && ! -L /dev/dri/card1 ]]; then
             sudo ln -s "$virtual_card" /dev/dri/card1
           fi
-          LIBGL_ALWAYS_SOFTWARE=1 timeout --kill-after=5s 110s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" kde
+          for mode in kde kde-audio; do
+            LIBGL_ALWAYS_SOFTWARE=1 timeout --kill-after=5s 110s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" "$mode"
+          done
       - name: Check out the Occultation pairing implementation
         uses: actions/checkout@v4
         with:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot one private KWin/Plasma session and an Aphelion video host."""
 import argparse
+from contextlib import nullcontext
 import fcntl
 import ipaddress
 import json
@@ -26,6 +27,7 @@ CLEARED = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY",
            "XDG_SESSION_ID", "SESSION_MANAGER", "XDG_SEAT", "XDG_VTNR",
            "KWIN_WAYLAND_NO_PERMISSION_CHECKS")
 SOCKET = "wayland-aphelion"
+AUDIO_SINK = "aphelion_kde"
 
 
 def private_env(source, root):
@@ -89,6 +91,33 @@ def wait_for_socket(path, process):
         time.sleep(0.05)
 
 
+def isolate_audio_devices(root):
+    config = root / "config" / "wireplumber" / "wireplumber.conf.d"
+    config.mkdir(parents=True, mode=0o700, exist_ok=True)
+    (config / "90-aphelion-private-audio.conf").write_text(
+        "wireplumber.profiles = { main = { monitor.alsa = disabled\n"
+        "monitor.bluez = disabled\nmonitor.bluez-midi = disabled\n} }\n", encoding="utf-8",
+    )
+
+
+def start_audio(root, children):
+    pulse = launch(["pipewire-pulse"])
+    children.append(pulse)
+    wait_for_socket(root / "pulse" / "native", pulse)
+    for arguments in (
+        ["load-module", "module-null-sink", f"sink_name={AUDIO_SINK}",
+         "sink_properties=device.description=Aphelion", "rate=48000",
+         "channels=2", "channel_map=front-left,front-right"],
+        ["set-default-sink", AUDIO_SINK],
+    ):
+        subprocess.run(["pactl", *arguments], check=True, timeout=10, stdout=subprocess.DEVNULL)
+    sources = subprocess.check_output(["pactl", "list", "short", "sources"], text=True, timeout=10)
+    if not any(line.split()[1:2] == [f"{AUDIO_SINK}.monitor"] for line in sources.splitlines()):
+        raise RuntimeError("private audio monitor did not appear")
+    print("Audio: private KDE stereo output (no host microphone)", flush=True)
+    return pulse
+
+
 def desktop(root, config):
     # The compositor provides its own Wayland display to the child. Never import
     # these variables into the user's shared systemd manager.
@@ -119,11 +148,14 @@ def session(root, config):
     children = []
     try:
         subprocess.run(["kbuildsycoca6", "--noincremental"], timeout=30, check=True)
+        if config["audio"]:
+            isolate_audio_devices(root)
         pipewire = launch(["pipewire"])
         children.append(pipewire)
         wait_for_socket(root / "pipewire-0", pipewire)
         wireplumber = launch(["wireplumber"])
         children.append(wireplumber)
+        pulse = start_audio(root, children) if config["audio"] else None
         cmd = [sys.executable, str(Path(__file__).resolve()), "--internal", "desktop"]
         runner = root / "aphelion-desktop"
         runner.write_text("#!/bin/sh\nexec " + shlex.join(cmd) + "\n", encoding="utf-8")
@@ -134,7 +166,9 @@ def session(root, config):
                        "--no-global-shortcuts", "--exit-with-session", str(runner)])
         children.append(kwin)
         while kwin.poll() is None:
-            for component in (pipewire, wireplumber):
+            for component in (pipewire, wireplumber, pulse):
+                if component is None:
+                    continue
                 if component.poll() is not None:
                     raise RuntimeError(f"private {component.args[0]} exited ({component.returncode})")
             time.sleep(0.1)
@@ -235,6 +269,9 @@ def main():
     parser.add_argument("--tailscale", action="store_true")
     parser.add_argument("--view-only", action="store_true")
     parser.add_argument("--phrase-pair", action="store_true")
+    parser.add_argument("--audio", action="store_true", help="stream the private KDE stereo output")
+    parser.add_argument("--probe-zero-copy", action="store_true",
+                        help="test private KDE DMA-BUF import without opening host ports")
     parser.add_argument("--encoder", choices=("gst-nvenc", "gst-x264"), default="gst-nvenc")
     parser.add_argument("--size", default="1280x720")
     parser.add_argument("--http", type=int, default=48989)
@@ -245,7 +282,13 @@ def main():
     args = parser.parse_args()
     if os.geteuid() == 0:
         raise ValueError("run private KDE as your normal user, not root")
-    missing = [p for p in PROGRAMS if shutil.which(p) is None]
+    if args.probe_zero_copy and (args.tailscale or args.phrase_pair or args.audio or args.encoder != "gst-nvenc"):
+        raise ValueError("the NVENC probe cannot open host ports, enable pairing, or run audio")
+    application = args.application[1:] if args.application[:1] == ["--"] else args.application
+    required = PROGRAMS + (("pipewire-pulse", "pactl") if args.audio else ())
+    if args.probe_zero_copy and not application:
+        required += ("konsole",)
+    missing = [p for p in required if shutil.which(p) is None]
     if missing:
         raise RuntimeError("missing headless programs: " + ", ".join(missing) + " (nothing was installed)")
     if not all(0 <= p <= 65535 for p in (args.http, args.https)) or (args.http == args.https != 0):
@@ -261,22 +304,34 @@ def main():
     host = args.host.resolve(strict=True)
     if not host.is_file() or not os.access(host, os.X_OK):
         raise ValueError("specified Aphelion host is not executable")
-    state = private_state(args.state)
-    with open(state / "launcher.lock", "a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state = None if args.probe_zero_copy else private_state(args.state)
+    with (open(state / "launcher.lock", "a+b") if state else nullcontext()) as lock:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(prefix="aphelion-kde.") as tmp:
             root = Path(tmp)
-            initialize_identity(host, state, root)
+            if state is not None:
+                initialize_identity(host, state, root)
             os.mkfifo(root / "control", 0o600)
-            desktop_entry(root, host, args.view_only)
-            host_args = [str(host), "serve-kde", str(state), ip, str(args.http), str(args.https),
-                         f"--encoder={args.encoder}"]
-            if not args.view_only:
-                host_args.append("--input")
-            if args.phrase_pair:
-                host_args.append("--phrase-pair")
-            application = args.application[1:] if args.application[:1] == ["--"] else args.application
-            (root / "launch.json").write_text(json.dumps(dict(size=size, host_args=host_args, application=application)), encoding="utf-8")
+            desktop_entry(root, host, args.view_only or args.probe_zero_copy)
+            if args.probe_zero_copy:
+                host_args = [str(host), "probe-kde-dmabuf-nvenc"]
+                if not application:
+                    # KWin subscribes to changes. A visibly changing window keeps the
+                    # probe reproducible without automating the user's actual desktop.
+                    paint = "import time\nfor n in range(800):\n    print('Aphelion hardware probe', n, flush=True)\n    time.sleep(0.05)"
+                    application = ["konsole", "--separate", "-e", sys.executable, "-u", "-c", paint]
+            else:
+                host_args = [str(host), "serve-kde", str(state), ip, str(args.http), str(args.https),
+                             f"--encoder={args.encoder}"]
+                if not args.view_only:
+                    host_args.append("--input")
+                if args.phrase_pair:
+                    host_args.append("--phrase-pair")
+                if args.audio:
+                    host_args.append("--kde-audio")
+            (root / "launch.json").write_text(json.dumps(dict(size=size, host_args=host_args,
+                application=application, audio=args.audio)), encoding="utf-8")
             if args.tailscale:
                 print(f"Add PC in Moonlight: {ip}:{args.http}", flush=True)
             if args.phrase_pair and sys.stdout.isatty():

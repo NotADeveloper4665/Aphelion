@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && $# == 2 ]] || exit 2
 client=$1 mode=$2
-[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb || "$mode" == kde ]] || exit 2
+[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb || "$mode" == kde || "$mode" == kde-audio ]] || exit 2
 dir="$(mktemp -d "${RUNNER_TEMP:?}/aphelion-headless.XXXXXX")"
 launcher=
 cleanup() {
@@ -28,7 +28,7 @@ state="$dir/state"
 mkfifo "$dir/stdin"
 exec 9<>"$dir/stdin"
 width=640 height=360 client_mode=--video-only virtual=0
-if [[ "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb || "$mode" == kde ]]; then
+if [[ "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb || "$mode" == kde || "$mode" == kde-audio ]]; then
     width=1280 height=720 client_mode=--720p-remote
 fi
 canvas="${width}x${height}"
@@ -42,10 +42,16 @@ else
     args+=(--display :83 -- bash -c 'xsetroot -solid white && touch "$1"' _ "$dir/painted")
 fi
 bash -n scripts/aphelion-headless.sh
-if [[ "$mode" == kde ]]; then
-    python3 scripts/aphelion-kde.py --state "$state" --size 1280x720 --http 0 --https 0 \
-        --encoder gst-x264 -- xmessage -center -geometry 520x220 -bg white -fg black "Aphelion private KDE" \
-        <&9 9<&- >"$dir/host.log" 2>&1 &
+if [[ "$mode" == kde || "$mode" == kde-audio ]]; then
+    kde_args=(--state "$state" --size 1280x720 --http 0 --https 0 --encoder gst-x264)
+    app=(xmessage -center -geometry 520x220 -bg white -fg black "Aphelion private KDE")
+    if [[ "$mode" == kde-audio ]]; then
+        kde_args+=(--audio)
+        client_mode=--720p-remote-audio
+        ffmpeg -nostdin -v error -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=30' -ac 2 "$dir/tone.wav"
+        app=(bash -c 'paplay --device=aphelion_kde "$1" & exec xmessage -center -geometry 520x220 -bg white -fg black "Aphelion private KDE audio"' _ "$dir/tone.wav")
+    fi
+    python3 scripts/aphelion-kde.py "${kde_args[@]}" -- "${app[@]}" <&9 9<&- >"$dir/host.log" 2>&1 &
 else
     bash scripts/aphelion-headless.sh "${args[@]}" <&9 9<&- >"$dir/host.log" 2>&1 &
 fi
@@ -105,7 +111,7 @@ w, h = map(int, sys.argv[3:5])
 assert len(data) == w * h
 if sys.argv[2] in {"virtual", "gst-encoded-xvfb"}:
     assert min(data) >= 230, "decoded capture did not match the white Xvfb desktop"
-elif sys.argv[2] == "kde":
+elif sys.argv[2] in {"kde", "kde-audio"}:
     assert min(data) < 120 and max(data) > 190, "no rendered KDE or application pixels"
 else:
     upper = data[(h // 4) * w:(h // 4 + 1) * w]
@@ -116,4 +122,8 @@ wait "$launcher"
 launcher=
 if ((virtual)); then [[ ! -S /tmp/.X11-unix/X83 ]]; fi
 cat "$dir/client.log" | grep -E 'Stock Moonlight (delivered|received)'
+if [[ "$mode" == kde-audio ]]; then
+    grep -Fxq 'Audio: private KDE stereo output (no host microphone)' "$dir/host.log"
+    grep -Fx 'Stock Moonlight decoded the private KDE 440 Hz audio tone.' "$dir/client.log"
+fi
 echo "Verified the headless $mode source with the stock Moonlight client and clean teardown."

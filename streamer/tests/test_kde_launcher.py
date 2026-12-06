@@ -36,6 +36,17 @@ class PrivateKdeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 kde.desktop_entry(root, Path("/tmp/evil%F"), False)
 
+    def test_audio_config_disables_only_physical_audio_monitors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kde.isolate_audio_devices(root)
+            fragments = list(root.glob("config/wireplumber/wireplumber.conf.d/*.conf"))
+            self.assertEqual(len(fragments), 1)
+            text = fragments[0].read_text()
+            self.assertIn("monitor.alsa = disabled", text)
+            self.assertIn("monitor.bluez = disabled", text)
+            self.assertNotIn("monitor.v4l2", text)
+
     def test_invalid_sizes_and_nonprivate_state_are_rejected(self):
         self.assertEqual(kde.parse_size("1280x720"), (1280, 720))
         for value in ("1281x720", "320x160", "1280x4096", "12345x720", ":0"):

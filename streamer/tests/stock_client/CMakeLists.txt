@@ -4,4 +4,6 @@ add_subdirectory("${MOONLIGHT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/moonligh
 add_executable(aphelion-stock-client stock_client.c)
 target_compile_features(aphelion-stock-client PRIVATE c_std_11)
 target_include_directories(aphelion-stock-client PRIVATE "${MOONLIGHT_SOURCE_DIR}/src")
-target_link_libraries(aphelion-stock-client PRIVATE moonlight-common-c)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(APHELION_OPUS REQUIRED IMPORTED_TARGET opus)
+target_link_libraries(aphelion-stock-client PRIVATE moonlight-common-c PkgConfig::APHELION_OPUS)

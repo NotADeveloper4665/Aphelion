@@ -125,8 +125,8 @@ private session.
 By default, authenticated playback sessions may send supported keyboard keys,
 relative pointer movement and buttons to this private KWin compositor only. Use
 `--view-only` to omit that capability, not merely to hide controls in the client.
-This route does not accept absolute pointer, touch, gamepad, or audio input;
-audio playback is not yet enabled either. Use relative mouse mode on your client.
+This route does not accept absolute pointer, touch, gamepad, or microphone
+forwarding. Desktop stereo output is opt-in with `--audio`. Use relative mouse mode on your client.
 
 `--size 1920x1080` sets the virtual canvas and `--encoder gst-x264` is an explicit
 software alternative to the default NVENC if the matching GStreamer element is
@@ -140,3 +140,33 @@ The private KDE graph repeats its latest real image when the desktop is idle
 and immediately accepts a replacement image. The other capture routes are
 unchanged. Aphelion passes only encoded H.264 through the encoder pipe. GPU-native capture, zero-copy,
 and latency comparisons are separate verification targets.
+
+### Audio from the private KDE desktop
+
+```sh
+python3 scripts/aphelion-kde.py --tailscale --audio -- konsole --separate
+```
+
+The launcher starts its own PipeWire PulseAudio server, selects a virtual stereo
+output, and streams only that output's monitor through Aphelion's stereo Opus
+pipeline. WirePlumber's ALSA and Bluetooth audio monitors are disabled for
+this audio-enabled private instance, not in the user's regular session. The
+launcher checks for `pipewire-pulse` and `pactl` without installing them. It does
+not use the physical microphone, mix the physical desktop's audio, or redirect
+the default output of the user's existing session. Without `--audio`, behavior
+is unchanged.
+
+### Local-only DMA-BUF/NVENC probe
+
+```sh
+python3 scripts/aphelion-kde.py --probe-zero-copy
+```
+
+The probe starts an isolated private KDE test desktop with a changing terminal
+window. It opens no Aphelion network ports, creates no pairing identity, and
+does not use or modify the physical desktop. It accepts the specifically selected
+DMA-BUF to EGL/GL/CUDA path only when the GPU interop trace and H.264 output are
+both observed; it does not fall back to software or the ordinary headless video
+graph. This is a GTX 1060 hardware evidence gate, not an option that makes live
+streams zero-copy. GPU-internal copies may still occur even if CPU readback is
+avoided. Existing software and normal NVENC playback paths are unchanged.
