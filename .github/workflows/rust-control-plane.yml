@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install FFmpeg and libopus for Rust media integration coverage
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y ffmpeg libopus-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y ffmpeg libopus-dev libssl-dev cmake pkg-config
       - name: Build workspace
         run: cargo build --workspace 
       - name: Run tests
@@ -40,6 +40,16 @@ jobs:
             streamer/tests/nanors_reference.c "$ref/rs.c" \
             "$ref/deps/obl/oblas_common.c" "$ref/deps/obl/oblas_lite.c" -o "$native"
           APHELION_NANORS_REFERENCE="$native" cargo test -p aphelion-streamer --test moonlight_wire_reference
+      - name: Stream to the pinned stock Moonlight client
+        shell: bash
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/aphelion-stock-client"
+          cmake -S streamer/tests/stock_client -B "$build" \
+            -DMOONLIGHT_SOURCE_DIR="$GITHUB_WORKSPACE/_moonlight_reference" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$build" -j 2
+          APHELION_STOCK_CLIENT="$build/aphelion-stock-client" \
+            cargo test -p aphelion-streamer pinned_stock_moonlight_client_receives_actual_h264_and_opus -- --nocapture
       - name: Run supervisor-worker IPC smoke test
         run: ./target/debug/supervisor
       - name: Verify restart after an injected worker crash

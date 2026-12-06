@@ -735,15 +735,21 @@ mod tests {
 
     #[test]
     fn paired_launch_negotiates_stock_rtsp_without_claiming_unattached_playback() {
-        exercise_stock_launch(false);
+        exercise_stock_launch(false, None);
     }
 
     #[test]
     fn attached_stock_launch_delivers_ffmpeg_h264_from_the_advertised_udp_socket() {
-        exercise_stock_launch(true);
+        exercise_stock_launch(true, None);
     }
 
-    fn exercise_stock_launch(attach_video: bool) {
+    #[test]
+    fn pinned_stock_moonlight_client_receives_actual_h264_and_opus() {
+        let Some(binary) = std::env::var_os("APHELION_STOCK_CLIENT") else { return; };
+        exercise_stock_launch(true, Some(std::path::Path::new(&binary)));
+    }
+
+    fn exercise_stock_launch(attach_video: bool, stock_binary: Option<&std::path::Path>) {
         const SERVER_CERT: &[u8] = include_bytes!("../tests/fixtures/server-cert.der");
         const SERVER_KEY: &[u8] = include_bytes!("../tests/fixtures/server-key.der");
         const CLIENT_CERT: &[u8] = include_bytes!("../tests/fixtures/client-cert.der");
@@ -782,6 +788,7 @@ mod tests {
                 struct FixtureFrames(u32, u32, u8);
                 impl FrameSource for FixtureFrames {
                     fn next_frame(&mut self) -> Result<crate::capture::CapturedFrame, crate::capture::CaptureError> {
+                        std::thread::sleep(Duration::from_millis(16));
                         self.2 = self.2.wrapping_add(9);
                         Ok(crate::capture::CapturedFrame {
                             width: self.0, height: self.1, received_at: Instant::now(),
@@ -834,6 +841,11 @@ mod tests {
         let address: SocketAddr = address.parse().unwrap();
         assert_eq!(address.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
         assert!(launch(4).contains("<gamesession>0</gamesession>"));
+
+        if let Some(binary) = stock_binary {
+            run_stock_client(&broker, binary, address, &root.0.join("stock.h264"));
+            return;
+        }
 
         let slot = broker.state.lock().unwrap().launches[0].state.clone();
         slot.lock().unwrap().expected_peer = "127.0.0.2".parse().unwrap();
@@ -1055,4 +1067,61 @@ mod tests {
         drop(slot);
         assert!(launch(4).contains("<gamesession>0</gamesession>"));
     }
+
+    /// Program drives the pinned official client. Control stays responsive
+    /// while bounded real encoders operate on their own worker threads.
+    fn run_stock_client(broker: &MoonlightLaunchBroker, binary: &std::path::Path,
+                        address: SocketAddr, capture: &std::path::Path) {
+        use std::process::{Child, Command, Stdio};
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() { let _ = self.0.kill(); }
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut child = ChildGuard(Command::new(binary)
+            .arg(format!("rtspenc://{address}")).arg(capture)
+            .stdout(Stdio::inherit()).stderr(Stdio::inherit()).spawn().unwrap());
+        let mut video_task = None;
+        let mut audio_task = None;
+        let until = Instant::now() + Duration::from_secs(28);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() { break Some(status); }
+            if Instant::now() >= until { break None; }
+            if let Some(transaction) = broker.poll_rtsp().unwrap() {
+                if let Some(error) = transaction.video_prepare_error { panic!("stock video preflight: {error}"); }
+            }
+            broker.poll_control_peers().unwrap();
+            broker.poll_media_peers().unwrap();
+            if video_task.is_none() {
+                if let Some(mut video) = broker.take_ready_video().unwrap() {
+                    video_task = Some(thread::spawn(move || -> Result<(), crate::pipeline::PipelineError> {
+                        while video.pump_once()?.is_some() {}
+                        Ok(())
+                    }));
+                }
+            }
+            if audio_task.is_none() {
+                if let Some(mut audio) = broker.take_ready_audio().unwrap() {
+                    audio_task = Some(thread::spawn(move || -> io::Result<()> {
+                        while audio.pump_once()?.is_some() {}
+                        Ok(())
+                    }));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        broker.shutdown();
+        assert!(status.is_some_and(|status| status.success()), "stock Moonlight did not complete: {status:?}");
+        video_task.expect("live stock video worker").join().unwrap().unwrap();
+        audio_task.expect("live stock audio worker").join().unwrap().unwrap();
+        let decoded = Command::new("ffmpeg").args(["-nostdin","-v","error","-xerror","-f","h264","-i"])
+            .arg(capture).args(["-frames:v","1","-pix_fmt","gray","-f","rawvideo","pipe:1"])
+            .output().unwrap();
+        assert!(decoded.status.success(), "stock IDR did not decode: {}", String::from_utf8_lossy(&decoded.stderr));
+        assert_eq!(decoded.stdout.len(), 640 * 360);
+    }
+
 }

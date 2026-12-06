@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(aphelion_stock_client C)
+add_subdirectory("${MOONLIGHT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/moonlight" EXCLUDE_FROM_ALL)
+add_executable(aphelion-stock-client stock_client.c)
+target_compile_features(aphelion-stock-client PRIVATE c_std_11)
+target_include_directories(aphelion-stock-client PRIVATE "${MOONLIGHT_SOURCE_DIR}/src")
+target_link_libraries(aphelion-stock-client PRIVATE moonlight-common-c)
