@@ -25,7 +25,9 @@ CLEARED = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY",
            "PULSE_SERVER", "PULSE_RUNTIME_PATH", "PIPEWIRE_REMOTE",
            "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_CONFIG_DIR", "KWIN_DRM_DEVICES",
            "XDG_SESSION_ID", "SESSION_MANAGER", "XDG_SEAT", "XDG_VTNR",
-           "KWIN_WAYLAND_NO_PERMISSION_CHECKS")
+           "KWIN_WAYLAND_NO_PERMISSION_CHECKS",
+           # KDE otherwise tries to chown the private service cache to the sudo caller.
+           "SUDO_UID", "SUDO_GID", "SUDO_USER", "SUDO_COMMAND")
 SOCKET = "wayland-aphelion"
 AUDIO_SINK = "aphelion_kde"
 

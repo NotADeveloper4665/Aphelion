@@ -106,7 +106,8 @@ jobs:
             sudo ln -s "$virtual_card" /dev/dri/card1
           fi
           for mode in kde kde-audio; do
-            LIBGL_ALWAYS_SOFTWARE=1 timeout --kill-after=5s 110s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" "$mode"
+            LIBGL_ALWAYS_SOFTWARE=1 SUDO_UID=65534 SUDO_GID=65534 \
+              timeout --kill-after=5s 110s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" "$mode"
           done
       - name: Check out the Occultation pairing implementation
         uses: actions/checkout@v4

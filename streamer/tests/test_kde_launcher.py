@@ -23,6 +23,13 @@ class PrivateKdeTests(unittest.TestCase):
         self.assertEqual(private["PULSE_SERVER"], f"unix:{root / 'pulse' / 'native'}")
         self.assertEqual(private["HOME"], "/home/example")
 
+    def test_private_kde_does_not_inherit_sudo_caller_identity(self):
+        root = Path("/tmp/aphelion-kde.example")
+        sudo = {"SUDO_UID": "1000", "SUDO_GID": "1000",
+                "SUDO_USER": "desktop", "SUDO_COMMAND": "/bin/bash"}
+        private = kde.private_env(sudo, root)
+        self.assertFalse(sudo.keys() & private.keys())
+
     def test_only_the_requested_private_protocols_are_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
