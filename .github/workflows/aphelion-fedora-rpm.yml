@@ -39,6 +39,7 @@ jobs:
           SHIP: ${{ inputs.distribute }}
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           mode=--ci-smoke
           if [[ "$SHIP" == true ]]; then
             mode=--distribute
