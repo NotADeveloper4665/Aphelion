@@ -43,7 +43,12 @@ else
 fi
 bash -n scripts/aphelion-headless.sh
 if [[ "$mode" == kde || "$mode" == kde-audio ]]; then
-    kde_args=(--state "$state" --size 1280x720 --http 0 --https 0 --encoder gst-x264)
+    kde_encoder=${APHELION_TEST_KDE_ENCODER:-gst-x264}
+    case "$kde_encoder" in
+        gst-x264|gst-nvenc) ;;
+        *) echo 'Unsupported KDE test encoder'; exit 2 ;;
+    esac
+    kde_args=(--state "$state" --size 1280x720 --http 0 --https 0 --encoder "$kde_encoder")
     app=(xmessage -center -geometry 520x220 -bg white -fg black "Aphelion private KDE")
     if [[ "$mode" == kde-audio ]]; then
         kde_args+=(--audio)
