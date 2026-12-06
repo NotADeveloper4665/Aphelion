@@ -1,4 +1,8 @@
 //! Opt-in Linux host for the experimental Aphelion video stack.
+#[cfg(target_os = "linux")]
+#[path = "aphelion_video_host/portal.rs"]
+mod portal;
+
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("aphelion-video-host is available only on Linux");
@@ -30,6 +34,7 @@ mod linux {
         tls_http::{server_tls_config, PairedTlsHttpListener, TlsHttpError},
     };
     use nix::fcntl::{fcntl, FcntlArg};
+    use rsa::{pkcs8::DecodePrivateKey, traits::PublicKeyParts, RsaPrivateKey};
     use sha2::{Digest, Sha256};
     use zeroize::Zeroizing;
 
@@ -37,6 +42,7 @@ mod linux {
     const USAGE: &str = concat!(
         "aphelion-video-host init STATE_DIR CERT.der KEY.pkcs8.der\n",
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD]\n",
+        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
         "Video only. Add the bound host manually in Moonlight; no mDNS, audio, or input."
     );
@@ -49,7 +55,16 @@ mod linux {
             [cmd, state, cert, key] if cmd == "init" => initialize(state.as_ref(), cert.as_ref(), key.as_ref()),
             [cmd, state, ip, http, https, node, tail @ ..] if cmd == "serve" && tail.len() <= 1 => {
                 let remote = tail.first().map(|fd| inherited_portal_remote(fd)).transpose()?;
-                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, node.parse()?, remote)
+                let node = node.parse()?;
+                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, stop_flag()?,
+                    move |broker, desktop| match remote {
+                        Some(remote) => broker.with_portal_pipewire_remote(desktop, node, remote),
+                        None => broker.with_authorized_pipewire(desktop, node),
+                    },
+                )
+            }
+            [cmd, state, ip, http, https] if cmd == "serve-portal" => {
+                serve_portal(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?)
             }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
         }
@@ -62,6 +77,11 @@ mod linux {
         }
         let cert = fs::read(cert)?;
         let key = Zeroizing::new(fs::read(key)?);
+        let rsa = RsaPrivateKey::from_pkcs8_der(&key)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Moonlight pairing needs an RSA PKCS#8 key"))?;
+        if !(2048..=4096).contains(&rsa.n().bits()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "pairing needs a 2048–4096-bit RSA key").into());
+        }
         server_tls_config(&cert, &key)?;
         store.save_server_identity(&cert, &key)?;
         Ok(())
@@ -81,9 +101,38 @@ mod linux {
         Ok(remote)
     }
 
+    fn stop_flag() -> Result<Arc<AtomicBool>, ErrorBox> {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let signal = stopping.clone();
+        ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+        Ok(stopping)
+    }
+
+    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16) -> Result<(), ErrorBox> {
+        // Fail on an uninitialized host before asking the desktop owner to share.
+        if MoonlightPairingStore::open(state)?.load_server_identity()?.is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity").into());
+        }
+        let stopping = stop_flag()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let grant = runtime.block_on(super::portal::Grant::authorize(stopping.clone()))
+            .map_err(|error| io::Error::other(format!("desktop authorization failed: {error}")))?;
+        let node = grant.node();
+        let provider = grant.remote_provider(runtime.handle().clone());
+        let result = serve(state, ip, http, https, stopping, move |broker, desktop| {
+            broker.with_portal_remote_provider(desktop, node, provider)
+        });
+        runtime.block_on(grant.close());
+        result
+    }
+
     fn serve(
-        state: &Path, ip: IpAddr, http: u16, https: u16, node: u32, remote: Option<OwnedFd>,
+        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>,
+        prepare: impl FnOnce(MoonlightLaunchBroker, AppId) -> io::Result<MoonlightLaunchBroker>,
     ) -> Result<(), ErrorBox> {
+        if stopping.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "host stopped before serving").into());
+        }
         let store = MoonlightPairingStore::open(state)?;
         let identity = store.load_server_identity()?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity"))?;
@@ -92,11 +141,7 @@ mod linux {
         let discovery = Arc::new(MoonlightDiscovery::new(
             host_id, "Aphelion Rust Video".into(), vec![DiscoveryApp { id: desktop, title: "Desktop (video only)".into() }],
         )?);
-        let broker = MoonlightLaunchBroker::new(ip)?;
-        let broker = Arc::new(match remote {
-            Some(remote) => broker.with_portal_pipewire_remote(desktop, node, remote)?,
-            None => broker.with_authorized_pipewire(desktop, node)?,
-        });
+        let broker = Arc::new(prepare(MoonlightLaunchBroker::new(ip)?, desktop)?);
         let paired = Arc::new(PairedTlsHttpListener::bind(
             SocketAddr::new(ip, https), &identity.certificate_der, identity.private_key_pkcs8_der(),
             MoonlightPairingStore::open(state)?,
@@ -106,10 +151,6 @@ mod linux {
         )?);
         paired.set_nonblocking_accept(true)?;
         bootstrap.set_nonblocking_accept(true)?;
-        let stopping = Arc::new(AtomicBool::new(false));
-        let signal = stopping.clone();
-        ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
-
         let mut listeners = Vec::new();
         // A held PIN exchange does not monopolize bootstrap discovery. These
         // are finite workers, with bounded per-connection handshake deadlines.
@@ -125,7 +166,7 @@ mod linux {
             let (listener, discovery, broker, stop) = (paired.clone(), discovery.clone(), broker.clone(), stopping.clone());
             listeners.push(thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    if let Err(error) = discovery.serve_with_launch_once(&listener, &broker, || None) {
+                    if let Err(error) = discovery.serve_with_launch_once(&listener, &broker, || broker.active_app()) {
                         if matches!(error, TlsHttpError::Io(e) if e.kind() == io::ErrorKind::WouldBlock) {
                             thread::sleep(IDLE);
                         }

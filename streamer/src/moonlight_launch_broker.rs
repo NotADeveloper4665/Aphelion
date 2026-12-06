@@ -91,6 +91,7 @@ struct BrokerState {
 }
 struct Slot {
     client_id: String,
+    app_id: AppId,
     expires: Instant,
     state: Arc<Mutex<Launch>>,
     lifecycle: Arc<PlaybackLease>,
@@ -235,24 +236,47 @@ impl MoonlightLaunchBroker {
     /// lookup. A connected remote is single-use; obtain a new grant to retry.
     #[cfg(target_os = "linux")]
     pub fn with_portal_pipewire_remote(
-        mut self, desktop_app: AppId, node_id: u32, remote: std::os::fd::OwnedFd,
+        self, desktop_app: AppId, node_id: u32, remote: std::os::fd::OwnedFd,
     ) -> io::Result<Self> {
         if node_id == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "portal PipeWire node must be nonzero"));
         }
         let remote = Mutex::new(Some(remote));
+        self.with_portal_remote_provider(desktop_app, node_id, move || {
+            remote.lock().map_err(|_| io::Error::other("portal grant unavailable"))?.take()
+                .ok_or_else(|| io::Error::other("portal remote already used; acquire a fresh grant"))
+        })
+    }
+
+    /// A local desktop portal session may open a fresh restricted remote for
+    /// each launch. This callback must never fall back to the default remote.
+    #[cfg(target_os = "linux")]
+    pub fn with_portal_remote_provider(
+        mut self, desktop_app: AppId, node_id: u32,
+        open_remote: impl Fn() -> io::Result<std::os::fd::OwnedFd> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        if node_id == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "portal PipeWire node must be nonzero"));
+        }
         self.video_source = Some(Box::new(move |app, profile| {
             if app != desktop_app {
                 return Err(Box::new(io::Error::new(io::ErrorKind::NotFound, "app has no portal grant")));
             }
-            let remote = remote.lock().map_err(|_| io::Error::other("portal grant unavailable"))?.take()
-                .ok_or_else(|| io::Error::other("portal remote already used; acquire a fresh grant"))?;
+            let remote = open_remote()?;
             let source = PipeWireCapture::spawn_with_portal_remote(CaptureConfig {
                 node_id, width: profile.width, height: profile.height, frames_per_second: profile.frames_per_second,
             }, remote)?;
             Ok(Box::new(source))
         }));
         Ok(self)
+    }
+
+    pub fn active_app(&self) -> Option<AppId> {
+        let state = self.state.lock().ok()?;
+        state.launches.iter().find_map(|slot| {
+            (slot.lifecycle.running.load(Ordering::Acquire) && !slot.lifecycle.stopped.load(Ordering::Acquire))
+                .then_some(slot.app_id)
+        })
     }
 
     pub fn shutdown(&self) {
@@ -335,6 +359,7 @@ impl MoonlightLaunchBroker {
         state.used_keys.insert(key_hash);
         state.launches.push(Slot {
             client_id: client_id.clone(),
+            app_id,
             expires,
             state: Arc::new(Mutex::new(Launch {
                 client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener, cipher,
@@ -785,6 +810,7 @@ mod tests {
             assert_eq!(video.client_id, "verified-phone");
             assert_eq!(video.app_id, app_id);
             assert!(broker.take_ready_video().unwrap().is_none(), "video reservation can only transfer once");
+            assert_eq!(broker.active_app(), Some(app_id));
             let sent = (0..10).find_map(|_| match video.pump_once().unwrap() {
                 Some(PipelineStep::Sent { stats, .. }) => Some(stats),
                 Some(PipelineStep::Buffered) => None,
@@ -801,6 +827,7 @@ mod tests {
             assert_eq!(event, Some(SessionEvent::Teardown));
             drop(slot);
             assert_eq!(video.pump_once().unwrap(), None);
+            assert_eq!(broker.active_app(), None);
             assert!(TcpStream::connect(address).is_err());
             assert!(launch(4).contains("<gamesession>0</gamesession>"));
             return;

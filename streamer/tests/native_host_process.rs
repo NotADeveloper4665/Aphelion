@@ -81,6 +81,25 @@ fn executable_serves_discovery_during_local_pairing_and_releases_listeners_on_st
     assert!(TcpStream::connect(https).is_err());
 }
 
+#[test]
+fn unavailable_desktop_portal_fails_closed_before_discovery() {
+    let root = TestDir(std::env::temp_dir().join(format!("aphelion-missing-portal-{:032x}", rand::random::<u128>())));
+    fs::create_dir(&root.0).unwrap();
+    let state = root.0.join("state");
+    let cert = root.0.join("cert.der");
+    let key = root.0.join("key.der");
+    fs::write(&cert, include_bytes!("fixtures/server-cert.der")).unwrap();
+    fs::write(&key, include_bytes!("fixtures/server-key.der")).unwrap();
+    assert!(Command::new(BIN).arg("init").args([&state, &cert, &key]).status().unwrap().success());
+    let output = Command::new(BIN).arg("serve-portal").arg(&state)
+        .args(["127.0.0.1", "0", "0"])
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", root.0.join("absent.sock").display()))
+        .stdin(Stdio::null()).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("desktop authorization failed"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("READY"));
+}
+
 fn pair_request(address: SocketAddr, id: &str) -> TcpStream {
     let cert: String = include_bytes!("fixtures/client-cert.der").iter().map(|byte| format!("{byte:02X}")).collect();
     connect(address, &format!("/pair?phrase=getservercert&uniqueid={id}&devicename=test&salt={}&clientcert={cert}", "44".repeat(16)))

@@ -1,0 +1,23 @@
+# Run the experimental Linux video host
+
+The Rust host is **video only** and opt-in. The Syzygy launcher and backend remain unchanged. Hosted checks do not establish compatibility with a real KDE portal or a phone. There is no input, audio, or automatic host discovery.
+
+Requirements: a local Linux desktop session with the ScreenCast portal, GStreamer with the PipeWire source plugin, and FFmpeg with libx264. Run the host as the desktop user, not with sudo.
+
+1. Initialize an empty private state directory with your own RSA host certificate (DER) and matching PKCS#8 RSA private key (DER):
+
+   ```sh
+   ./bin/aphelion-video-host init "$HOME/.local/state/aphelion-rust-video" CERT.der KEY.pkcs8.der
+   ```
+
+2. In a local terminal, bind to a concrete address on the host. Use a different pair of ports if another host already owns these:
+
+   ```sh
+   ./bin/aphelion-video-host serve-portal "$HOME/.local/state/aphelion-rust-video" HOST_LAN_IP 47989 47984
+   ```
+
+   The desktop chooser asks which monitor or window to share. No grant is restored from disk. Denial, cancellation, or revocation does not fall back to another capture source. Keep the terminal open. For a deliberately preauthorized capture, use the lower-level `serve` command shown by `--help`.
+
+3. Add the bound address manually in Moonlight. The local terminal reports `PAIR APPROVAL_ID`. Enter `approve APPROVAL_ID PIN` there, using the code on the Moonlight client. Never share the PIN or private key in a public channel. Launch **Desktop (video only)**.
+
+Enter `stop` or press Ctrl+C in the host terminal to stop and close the portal session. This experimental host is intended for a trusted LAN; do not expose it directly to the internet.

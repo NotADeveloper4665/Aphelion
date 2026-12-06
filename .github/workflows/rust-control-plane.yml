@@ -364,6 +364,8 @@ jobs:
           mkdir -p "$bundle/bin"
           install -m 0755 target/release/supervisor "$bundle/bin/supervisor"
           install -m 0755 target/release/syzygy-worker "$bundle/bin/syzygy-worker"
+          install -m 0755 target/release/aphelion-video-host "$bundle/bin/aphelion-video-host"
+          install -m 0644 docs/RUST-VIDEO-RUN.md "$bundle/RUST-VIDEO.md"
           install -m 0755 packaging/aphelion-syzygy "$bundle/bin/aphelion-syzygy"
           install -m 0644 docs/PROTOTYPE-RUNTIME-TEST.md "$bundle/README.md"
           tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/aphelion-linux-x86_64.tar.gz" aphelion-linux-x86_64

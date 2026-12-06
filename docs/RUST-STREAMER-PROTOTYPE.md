@@ -12,7 +12,9 @@ An opt-in paired HTTPS route validates the configured application and launch key
 
 ## Run the experimental Linux video host
 
-This binary is opt-in; it does not replace the Syzygy backend. Build with `cargo build -p aphelion-streamer --bin aphelion-video-host`. It requires FFmpeg with libx264, GStreamer with the PipeWire source plugin, and a desktop capture already authorized by the owner.
+This binary is opt-in; it does not replace the Syzygy backend. The [Linux run guide](RUST-VIDEO-RUN.md) shows the recommended `serve-portal` path, which asks the local owner via the ScreenCast chooser, retains the grant only for that run, opens a fresh restricted PipeWire remote per capture, and shuts down when the grant closes. The prototype CI bundle includes the executable and run guide. Build separately with `cargo build -p aphelion-streamer --bin aphelion-video-host`.
+
+For already-authorized capture, the lower-level mode still exists:
 
 1. Initialize an empty state directory using a DER RSA certificate and matching PKCS#8 DER key: `aphelion-video-host init STATE_DIR CERT.der KEY.pkcs8.der`. The initialization command refuses to replace an existing identity.
 2. Run `aphelion-video-host serve STATE_DIR BIND_IP 47989 47984 NODE_ID [INHERITED_PORTAL_FD]`. With no descriptor, the node must already be accessible on the user's PipeWire connection. For KDE/Wayland's screen-cast portal, a desktop grant provider must keep the session alive and pass the OpenPipeWireRemote descriptor (3 or higher) into this process. The process transfers that grant exactly once to GStreamer. It does not request portal permission, and a bare node ID does not grant access to a portal-only node.
