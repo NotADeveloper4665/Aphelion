@@ -3,9 +3,16 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && $# == 2 ]] || exit 2
 client=$1 mode=$2
+soak=${APHELION_TEST_SOAK_SECONDS:-0}
+[[ "$soak" =~ ^(0|[1-9][0-9]{0,3})$ ]] || exit 2
+if ((soak)); then
+    [[ "$mode" == kde-audio && "${APHELION_TEST_KDE_GPU_CAPTURE:-0}" == 1 ]] || exit 2
+    ((soak >= 10 && soak <= 3600)) || exit 2
+fi
 [[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb || "$mode" == kde || "$mode" == kde-audio ]] || exit 2
 dir="$(mktemp -d "${RUNNER_TEMP:?}/aphelion-headless.XXXXXX")"
 launcher=
+gpu_monitor=
 cleanup() {
     local rc=$?
     trap - EXIT
@@ -13,8 +20,12 @@ cleanup() {
         printf 'stop\n' >&9 || :
         wait "$launcher" 2>/dev/null || :
     fi
+    if [[ -n "$gpu_monitor" ]]; then
+        touch "$dir/stop-gpu-monitor"
+        wait "$gpu_monitor" 2>/dev/null || :
+    fi
     if ((rc)); then
-        for f in "$dir"/{host,launch,client}.log; do
+        for f in "$dir"/{host,launch,client,gpu-vram}.log; do
             [[ ! -f "$f" ]] || { printf '== %s ==\n' "${f##*/}"; tail -n 50 "$f"; }
         done
     fi
@@ -56,7 +67,9 @@ if [[ "$mode" == kde || "$mode" == kde-audio ]]; then
     if [[ "$mode" == kde-audio ]]; then
         kde_args+=(--audio)
         client_mode=--720p-remote-audio
-        ffmpeg -nostdin -v error -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=30' -ac 2 "$dir/tone.wav"
+        tone_seconds=30
+        if ((soak)); then tone_seconds=$((soak + 75)); fi
+        ffmpeg -nostdin -v error -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=$tone_seconds" -ac 2 "$dir/tone.wav"
         app=(bash -c 'paplay --device=aphelion_kde "$1" & exec xmessage -center -geometry 520x220 -bg white -fg black "Aphelion private KDE audio"' _ "$dir/tone.wav")
     fi
     python3 scripts/aphelion-kde.py "${kde_args[@]}" -- "${app[@]}" <&9 9<&- >"$dir/host.log" 2>&1 &
@@ -109,7 +122,13 @@ fi
 curl -fsSk --max-time 5 --pinnedpubkey "$pin" --cert "$dir/client.pem" --key "$dir/client-key.pem" "$url" >"$dir/launch.log"
 rtsp="$(sed -n 's|.*<sessionUrl0>\(rtspenc://127[.]0[.]0[.]1:[1-9][0-9]*\)</sessionUrl0>.*|\1|p' "$dir/launch.log")"
 [[ -n "$rtsp" ]]
-"$client" "$rtsp" "$dir/start.h264" "$dir/recovery.h264" "$client_mode" >"$dir/client.log" 2>&1
+client_args=("$rtsp" "$dir/start.h264" "$dir/recovery.h264" "$client_mode")
+if ((soak)); then
+    client_args+=("$soak")
+    python3 streamer/tests/kde_gpu_vram.py "$launcher" "$soak" "$dir/stop-gpu-monitor" >"$dir/gpu-vram.log" 2>&1 &
+    gpu_monitor=$!
+fi
+"$client" "${client_args[@]}" >"$dir/client.log" 2>&1
 ffmpeg -nostdin -v error -xerror -f h264 -i "$dir/start.h264" -frames:v 1 -pix_fmt gray -f rawvideo "$dir/decoded.gray"
 python3 - "$dir/decoded.gray" "$mode" "$width" "$height" <<'PY'
 from pathlib import Path
@@ -128,8 +147,14 @@ PY
 printf 'stop\n' >&9
 wait "$launcher"
 launcher=
+if [[ -n "$gpu_monitor" ]]; then
+    touch "$dir/stop-gpu-monitor"
+    wait "$gpu_monitor"
+    gpu_monitor=
+    cat "$dir/gpu-vram.log"
+fi
 if ((virtual)); then [[ ! -S /tmp/.X11-unix/X83 ]]; fi
-cat "$dir/client.log" | grep -E 'Stock Moonlight (delivered|received)'
+grep -E '^(Stock Moonlight (delivered|received)|Soak )' "$dir/client.log"
 if [[ "$mode" == kde-audio ]]; then
     grep -Fxq 'Audio: private KDE stereo output (no host microphone)' "$dir/host.log"
     grep -Fx 'Stock Moonlight decoded the private KDE 440 Hz audio tone.' "$dir/client.log"

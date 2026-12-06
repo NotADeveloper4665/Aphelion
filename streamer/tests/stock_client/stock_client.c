@@ -1,6 +1,7 @@
 /* Hosted acceptance client using the pinned stock Moonlight common C library.
  * No UI, input, or desktop access: capture startup and recovery IDRs from loopback. */
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -13,7 +14,8 @@
 
 static FILE *video, *recovery;
 static atomic_bool got_idr, requested_refresh, got_recovery, got_audio;
-static atomic_uint sustained_units;
+static atomic_uint sustained_units, tone_windows;
+static unsigned soak_seconds;
 static int sustained_remote;
 static int require_tone;
 static OpusDecoder *tone_decoder;
@@ -60,7 +62,7 @@ static int submit_video(PDECODE_UNIT unit) {
 static void submit_audio(char *data, int length) {
     if (!data || length <= 0) return;
     atomic_store(&got_audio, true);
-    if (!require_tone || atomic_load(&got_tone)) return;
+    if (!require_tone || (!soak_seconds && atomic_load(&got_tone))) return;
     opus_int16 pcm[2 * 5760];
     const int samples = opus_decode(tone_decoder, (const unsigned char *)data, length, pcm, 5760, 0);
     for (int i = 0; i < samples; ++i) {
@@ -71,18 +73,77 @@ static void submit_audio(char *data, int length) {
         else if (value < -64) { tone_positive = 0; }
         if (tone_samples == 9600) {
             // 0.2 s of the fixture's 440 Hz tone should contain about 88 rising edges.
-            if (tone_cycles >= 80 && tone_cycles <= 96) atomic_store(&got_tone, true);
+            if (tone_cycles >= 80 && tone_cycles <= 96) {
+                atomic_store(&got_tone, true);
+                atomic_fetch_add(&tone_windows, 1);
+            }
             tone_samples = tone_cycles = 0;
         }
     }
 }
 
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        exit(2);
+    }
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
+
+static int run_soak(const struct timespec *poll_interval) {
+    const double startup = monotonic_seconds() + 14.0;
+    while ((!atomic_load(&got_tone) || atomic_load(&sustained_units) < 120) &&
+           monotonic_seconds() < startup) nanosleep(poll_interval, NULL);
+    if (!atomic_load(&got_tone) || atomic_load(&sustained_units) < 120) {
+        fputs("Soak could not establish both audio and video\n", stderr);
+        return 0;
+    }
+    unsigned frames = atomic_load(&sustained_units), tones = atomic_load(&tone_windows);
+    unsigned previous_frames = frames, previous_tones = tones;
+    const double start = monotonic_seconds();
+    double last_frame = start, last_tone = start, last_report = start;
+    while (monotonic_seconds() - start < soak_seconds) {
+        nanosleep(poll_interval, NULL);
+        const double now = monotonic_seconds();
+        const unsigned current_frames = atomic_load(&sustained_units);
+        const unsigned current_tones = atomic_load(&tone_windows);
+        if (current_frames != previous_frames) last_frame = now;
+        if (current_tones != previous_tones) last_tone = now;
+        if (now - last_frame > 2.0 || now - last_tone > 3.0) {
+            fprintf(stderr, "Soak stalled at %.1fs: video gap %.2fs, tone gap %.2fs\n",
+                    now - start, now - last_frame, now - last_tone);
+            return 0;
+        }
+        previous_frames = current_frames;
+        previous_tones = current_tones;
+        if (now - last_report >= 30.0 || now - start >= soak_seconds) {
+            const double fps = (current_frames - frames) / (now - last_report);
+            fprintf(stderr, "Soak %.1fs: %.1f video units/s, %u decoded tone windows\n",
+                    now - start, fps, current_tones - tones);
+            if (now - last_report >= 2.0 && fps < 54.0) return 0;
+            frames = current_frames;
+            tones = current_tones;
+            last_report = now;
+        }
+    }
+    fprintf(stderr, "Stock Moonlight delivered continuous GPU H.264 and decoded audio for %u seconds.\n", soak_seconds);
+    return 1;
+}
+
 int main(int argc, char **argv) {
-    require_tone = argc == 5 && strcmp(argv[4], "--720p-remote-audio") == 0;
+    if (argc == 6 && strcmp(argv[4], "--720p-remote-audio") == 0) {
+        char *end;
+        errno = 0;
+        const unsigned long seconds = strtoul(argv[5], &end, 10);
+        if (errno || end == argv[5] || *end || seconds < 10 || seconds > 3600) return 2;
+        soak_seconds = (unsigned)seconds;
+    }
+    require_tone = (argc == 5 || soak_seconds) && strcmp(argv[4], "--720p-remote-audio") == 0;
     sustained_remote = require_tone || (argc == 5 && strcmp(argv[4], "--720p-remote") == 0);
     const int video_only = (sustained_remote && !require_tone) || (argc == 5 && strcmp(argv[4], "--video-only") == 0);
     if (argc != 4 && !video_only && !require_tone) return 2; // authenticated loopback RTSP URL and two output files
-    alarm(25);
+    alarm(soak_seconds ? soak_seconds + 45 : 25);
     video = fopen(argv[2], "wb");
     if (!video) return 2;
     recovery = fopen(argv[3], "wb");
@@ -138,7 +199,10 @@ int main(int argc, char **argv) {
         return 3;
     }
     const struct timespec sleep_interval = {0, 20 * 1000 * 1000};
-    if (sustained_remote) {
+    int soak_passed = 1;
+    if (soak_seconds) {
+        soak_passed = run_soak(&sleep_interval);
+    } else if (sustained_remote) {
         for (int index = 0; index < 800 && (atomic_load(&sustained_units) < 480 ||
                  (require_tone && !atomic_load(&got_tone))); ++index)
             nanosleep(&sleep_interval, NULL);
@@ -150,6 +214,7 @@ int main(int argc, char **argv) {
     if (tone_decoder) opus_decoder_destroy(tone_decoder);
     fclose(video);
     fclose(recovery);
+    if (!soak_passed) return 6;
     if (sustained_remote) {
         const unsigned count = atomic_load(&sustained_units);
         fprintf(stderr, "Stock Moonlight delivered %u 720p60 remote-profile units after the initial IDR\n", count);
