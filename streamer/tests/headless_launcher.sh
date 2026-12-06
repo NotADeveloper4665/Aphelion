@@ -48,7 +48,10 @@ if [[ "$mode" == kde || "$mode" == kde-audio ]]; then
         gst-x264|gst-nvenc) ;;
         *) echo 'Unsupported KDE test encoder'; exit 2 ;;
     esac
+    gpu_capture=${APHELION_TEST_KDE_GPU_CAPTURE:-0}
+    [[ "$gpu_capture" == 0 || ( "$gpu_capture" == 1 && "$kde_encoder" == gst-nvenc ) ]] || exit 2
     kde_args=(--state "$state" --size 1280x720 --http 0 --https 0 --encoder "$kde_encoder")
+    if [[ "$gpu_capture" == 1 ]]; then kde_args+=(--gpu-capture); fi
     app=(xmessage -center -geometry 520x220 -bg white -fg black "Aphelion private KDE")
     if [[ "$mode" == kde-audio ]]; then
         kde_args+=(--audio)
@@ -130,5 +133,12 @@ cat "$dir/client.log" | grep -E 'Stock Moonlight (delivered|received)'
 if [[ "$mode" == kde-audio ]]; then
     grep -Fxq 'Audio: private KDE stereo output (no host microphone)' "$dir/host.log"
     grep -Fx 'Stock Moonlight decoded the private KDE 440 Hz audio tone.' "$dir/client.log"
+fi
+if [[ "$mode" == kde || "$mode" == kde-audio ]] && [[ "$gpu_capture" == 1 ]]; then
+    grep -Fx 'GPU capture verified: DMA-BUF imported, CUDA/GL registered, NVENC produced H.264' "$dir/host.log"
+    if grep -Ei 'system.memory copy|CPU.copy fallback|worker stopped|no encoded H.264 access unit' "$dir/host.log"; then
+        echo 'The opt-in GPU stream failed its no-fallback or idle-frame check'
+        exit 1
+    fi
 fi
 echo "Verified the headless $mode source with the stock Moonlight client and clean teardown."

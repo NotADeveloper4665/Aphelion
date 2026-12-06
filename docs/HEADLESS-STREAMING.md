@@ -170,3 +170,18 @@ both observed; it does not fall back to software or the ordinary headless video
 graph. This is a GTX 1060 hardware evidence gate, not an option that makes live
 streams zero-copy. GPU-internal copies may still occur even if CPU readback is
 avoided. Existing software and normal NVENC playback paths are unchanged.
+
+### Opt in to GPU-resident capture during a private KDE stream
+
+```sh
+python3 scripts/aphelion-kde.py --tailscale --gpu-capture --audio
+```
+
+This is experimental and requires the NVENC GStreamer encoder and the
+DMA-BUF/OpenGL path on the host. It keeps desktop pixels off the CPU readback
+path, not necessarily free of GPU-to-GPU staging. The host requires logged
+DMA-BUF import and CUDA/GL registration plus actual H.264 output. If it detects
+an unsupported route or reports a CPU-copy fallback, it fails rather than
+silently falling back. Start without `--gpu-capture` to use the unchanged
+default. The flag is for private KDE only; it does not alter portal capture,
+pairing, or Syzygy.

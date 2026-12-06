@@ -274,6 +274,8 @@ def main():
     parser.add_argument("--audio", action="store_true", help="stream the private KDE stereo output")
     parser.add_argument("--probe-zero-copy", action="store_true",
                         help="test private KDE DMA-BUF import without opening host ports")
+    parser.add_argument("--gpu-capture", action="store_true",
+                        help="require GPU-resident DMA-BUF capture with NVENC (private KDE only)")
     parser.add_argument("--encoder", choices=("gst-nvenc", "gst-x264"), default="gst-nvenc")
     parser.add_argument("--size", default="1280x720")
     parser.add_argument("--http", type=int, default=48989)
@@ -284,6 +286,8 @@ def main():
     args = parser.parse_args()
     if os.geteuid() == 0:
         raise ValueError("run private KDE as your normal user, not root")
+    if args.gpu_capture and (args.probe_zero_copy or args.encoder != "gst-nvenc"):
+        parser.error("--gpu-capture is for streaming with gst-nvenc; use --probe-zero-copy separately")
     if args.probe_zero_copy and (args.tailscale or args.phrase_pair or args.audio or args.encoder != "gst-nvenc"):
         raise ValueError("the NVENC probe cannot open host ports, enable pairing, or run audio")
     application = args.application[1:] if args.application[:1] == ["--"] else args.application
@@ -332,6 +336,8 @@ def main():
                     host_args.append("--phrase-pair")
                 if args.audio:
                     host_args.append("--kde-audio")
+                if args.gpu_capture:
+                    host_args.append("--gpu-capture")
             (root / "launch.json").write_text(json.dumps(dict(size=size, host_args=host_args,
                 application=application, audio=args.audio)), encoding="utf-8")
             if args.tailscale:

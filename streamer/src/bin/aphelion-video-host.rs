@@ -59,7 +59,7 @@ mod linux {
         "aphelion-video-host probe-dmabuf-nvenc\n",
         "aphelion-video-host probe-kde-dmabuf-nvenc\n",
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=software|nvenc|gst-nvenc|gst-x264] [--phrase-pair]\n",
-        "aphelion-video-host serve-kde STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT --encoder=gst-nvenc|gst-x264 [--input] [--kde-audio] [--phrase-pair]\n",
+        "aphelion-video-host serve-kde STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT --encoder=gst-nvenc|gst-x264 [--input] [--kde-audio] [--gpu-capture] [--phrase-pair]\n",
         "aphelion-video-host serve-xvfb STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT X11_DISPLAY --encoder=gst-nvenc|gst-x264 [--phrase-pair]\n",
         "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc] [--phrase-pair]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
@@ -112,6 +112,14 @@ mod linux {
         }
         let private_audio = private_audio_count == 1;
         if private_audio { args.retain(|arg| arg != "--kde-audio"); }
+        let gpu_capture_count = args.iter().filter(|arg| arg.as_str() == "--gpu-capture").count();
+        let gpu_capture = gpu_capture_count == 1;
+        if gpu_capture_count > 1 || (gpu_capture && (args.first().map(String::as_str) != Some("serve-kde")
+            || !matches!(gst_encoder, Some(GstEncoder::Nvenc)))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "--gpu-capture requires serve-kde with --encoder=gst-nvenc").into());
+        }
+        if gpu_capture { args.retain(|arg| arg != "--gpu-capture"); }
         let audio = if args.len() >= 2 && args[args.len() - 2] == "--audio-pulse" {
             if !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal")) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--audio-pulse is only valid for serving").into());
@@ -167,7 +175,7 @@ mod linux {
             [cmd, state, ip, http, https] if cmd == "serve-kde" => {
                 let encoder = gst_encoder.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
                     "private KDE requires --encoder=gst-nvenc or --encoder=gst-x264"))?;
-                serve_kde(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, encoder, input, phrase_pairing, private_audio)
+                serve_kde(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, encoder, input, phrase_pairing, private_audio, gpu_capture)
             }
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
                 let ip = ip.parse()?;
@@ -260,10 +268,10 @@ mod linux {
     }
 
     fn serve_kde(state: &Path, ip: IpAddr, http: u16, https: u16,
-        encoder: GstEncoder, input: bool, phrase_pairing: bool, private_audio: bool) -> Result<(), ErrorBox> {
+        encoder: GstEncoder, input: bool, phrase_pairing: bool, private_audio: bool, gpu_capture: bool) -> Result<(), ErrorBox> {
         let stopping = stop_flag()?;
         let mut desktop = super::private_kde::PrivateKde::start(stopping.clone(), input)?;
-        let source = GstInput::KwinPipeWire(desktop.node);
+        let source = if gpu_capture { GstInput::KwinDmaBuf(desktop.node) } else { GstInput::KwinPipeWire(desktop.node) };
         encoder.validate_plugins(&source)?;
         let input = desktop.input.take();
         let audio = private_audio.then(private_kde_audio_source).transpose()?;
