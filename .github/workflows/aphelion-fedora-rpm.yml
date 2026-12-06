@@ -51,6 +51,11 @@ jobs:
           set -euo pipefail
           rpm=("$GITHUB_WORKSPACE"/rpm-ci/output/aphelion-[0-9]*.x86_64.rpm)
           test "${#rpm[@]}" = 1
+          echo '== Binary RPM package contents and metadata =='
+          rpm -qp --qf 'Release license marker: %{LICENSE}\n' "${rpm[0]}"
+          rpm -qpl "${rpm[0]}"
+          echo '== Binary RPM dependency requirements =='
+          rpm -qp --requires "${rpm[0]}" | LC_ALL=C sort -u
           dnf -y install "${rpm[0]}"
           aphelion-kde --help
           cmp streamer/src/phrase_words/LICENSE /usr/share/licenses/aphelion/BIP39-LICENSE
