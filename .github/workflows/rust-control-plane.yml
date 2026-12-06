@@ -53,6 +53,11 @@ jobs:
             cargo test -p aphelion-streamer pinned_stock_moonlight_client_receives_actual_h264_and_opus -- --nocapture
           APHELION_STOCK_STATUS_RECORDS="$status" \
             cargo test -p aphelion-supervisor --bin native-worker pinned_stock_client_wire_records_reach_supervisor_lifecycle -- --nocapture
+      - name: Install private hosted PipeWire capture fixture dependencies
+        run: sudo apt-get install --no-install-recommends -y pipewire wireplumber gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-base dbus-daemon jq
+      - name: Verify real Linux capture through the managed host and stock Moonlight
+        run: timeout --kill-after=5s 75s dbus-run-session -- bash streamer/tests/headless_pipewire.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client"
+
       - name: Reject explicitly selected NVENC on the GPU-less runner
         shell: bash
         run: |

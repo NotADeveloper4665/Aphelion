@@ -53,7 +53,8 @@ static void submit_audio(char *data, int length) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) return 2; // authenticated loopback RTSP URL and two output files
+    const int video_only = argc == 5 && strcmp(argv[4], "--video-only") == 0;
+    if (argc != 4 && !video_only) return 2; // authenticated loopback RTSP URL and two output files
     alarm(25);
     video = fopen(argv[2], "wb");
     if (!video) return 2;
@@ -100,15 +101,16 @@ int main(int argc, char **argv) {
         return 3;
     }
     const struct timespec sleep_interval = {0, 20 * 1000 * 1000};
-    for (int index = 0; index < 500 && (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || !atomic_load(&got_audio)); ++index)
+    for (int index = 0; index < 500 && (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || (!video_only && !atomic_load(&got_audio))); ++index)
         nanosleep(&sleep_interval, NULL);
     LiStopConnection();
     fclose(video);
     fclose(recovery);
-    if (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || !atomic_load(&got_audio)) {
+    if (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || (!video_only && !atomic_load(&got_audio))) {
         fprintf(stderr, "Stock client received startup IDR=%d recovery IDR=%d audio=%d\n", atomic_load(&got_idr), atomic_load(&got_recovery), atomic_load(&got_audio));
         return 4;
     }
-    puts("Stock Moonlight received startup and recovery H.264 IDRs and an Opus audio packet");
+    puts(video_only ? "Stock Moonlight received startup and recovery H.264 IDRs"
+                    : "Stock Moonlight received startup and recovery H.264 IDRs and an Opus audio packet");
     return 0;
 }
