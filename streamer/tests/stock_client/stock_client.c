@@ -12,6 +12,8 @@
 
 static FILE *video, *recovery;
 static atomic_bool got_idr, requested_refresh, got_recovery, got_audio;
+static atomic_uint sustained_units;
+static int sustained_remote;
 
 static void log_message(const char *fmt, ...) {
     va_list args;
@@ -36,6 +38,8 @@ static int submit_video(PDECODE_UNIT unit) {
         if (unit->frameType != FRAME_TYPE_IDR) return DR_OK;
         if (!write_idr(video, unit)) return DR_NEED_IDR;
         atomic_store(&got_idr, 1);
+    } else if (sustained_remote) {
+        if (unit->fullLength > 0 && unit->bufferList) atomic_fetch_add(&sustained_units, 1);
     } else if (unit->frameType != FRAME_TYPE_IDR && !atomic_exchange(&requested_refresh, 1)) {
         // Simulate a decoder losing its reference frame; let stock Moonlight
         // send its own urgent authenticated recovery request.
@@ -53,7 +57,8 @@ static void submit_audio(char *data, int length) {
 }
 
 int main(int argc, char **argv) {
-    const int video_only = argc == 5 && strcmp(argv[4], "--video-only") == 0;
+    sustained_remote = argc == 5 && strcmp(argv[4], "--720p-remote") == 0;
+    const int video_only = sustained_remote || (argc == 5 && strcmp(argv[4], "--video-only") == 0);
     if (argc != 4 && !video_only) return 2; // authenticated loopback RTSP URL and two output files
     alarm(25);
     video = fopen(argv[2], "wb");
@@ -77,12 +82,12 @@ int main(int argc, char **argv) {
     server.serverInfoGfeVersion = "3.23.0.74";
     server.rtspSessionUrl = argv[1];
     server.serverCodecModeSupport = 1;
-    config.width = 640;
-    config.height = 360;
+    config.width = sustained_remote ? 1280 : 640;
+    config.height = sustained_remote ? 720 : 360;
     config.fps = 60;
-    config.bitrate = 3000;
+    config.bitrate = sustained_remote ? 20000 : 3000;
     config.packetSize = 1024;
-    config.streamingRemotely = STREAM_CFG_LOCAL;
+    config.streamingRemotely = sustained_remote ? STREAM_CFG_REMOTE : STREAM_CFG_LOCAL;
     config.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
     config.supportedVideoFormats = VIDEO_FORMAT_H264;
     memset(config.remoteInputAesKey, 0x31, sizeof(config.remoteInputAesKey));
@@ -101,11 +106,21 @@ int main(int argc, char **argv) {
         return 3;
     }
     const struct timespec sleep_interval = {0, 20 * 1000 * 1000};
-    for (int index = 0; index < 500 && (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || (!video_only && !atomic_load(&got_audio))); ++index)
-        nanosleep(&sleep_interval, NULL);
+    if (sustained_remote) {
+        for (int index = 0; index < 800 && atomic_load(&sustained_units) < 480; ++index)
+            nanosleep(&sleep_interval, NULL);
+    } else {
+        for (int index = 0; index < 500 && (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || (!video_only && !atomic_load(&got_audio))); ++index)
+            nanosleep(&sleep_interval, NULL);
+    }
     LiStopConnection();
     fclose(video);
     fclose(recovery);
+    if (sustained_remote) {
+        const unsigned count = atomic_load(&sustained_units);
+        fprintf(stderr, "Stock Moonlight delivered %u 720p60 remote-profile units after the initial IDR\n", count);
+        return atomic_load(&got_idr) && count >= 480 ? 0 : 4;
+    }
     if (!atomic_load(&got_idr) || !atomic_load(&got_recovery) || (!video_only && !atomic_load(&got_audio))) {
         fprintf(stderr, "Stock client received startup IDR=%d recovery IDR=%d audio=%d\n", atomic_load(&got_idr), atomic_load(&got_recovery), atomic_load(&got_audio));
         return 4;

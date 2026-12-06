@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && $# == 2 ]] || exit 2
 client=$1 mode=$2
-[[ "$mode" == pattern || "$mode" == virtual ]] || exit 2
+[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote ]] || exit 2
 dir="$(mktemp -d "${RUNNER_TEMP:?}/aphelion-headless.XXXXXX")"
 launcher=
 cleanup() {
@@ -27,8 +27,12 @@ fixtures="$PWD/streamer/tests/fixtures"
 state="$dir/state"
 mkfifo "$dir/stdin"
 exec 9<>"$dir/stdin"
-args=(--state "$state" --size 640x360 --fps 60 --http 0 --https 0)
-if [[ "$mode" == pattern ]]; then
+width=640 height=360 client_mode=--video-only
+if [[ "$mode" == pattern-720p-remote ]]; then
+    width=1280 height=720 client_mode=--720p-remote
+fi
+args=(--state "$state" --size "${width}x${height}" --fps 60 --http 0 --https 0)
+if [[ "$mode" != virtual ]]; then
     args+=(--test-pattern)
 else
     args+=(--display :83 -- bash -c 'xsetroot -solid white && touch "$1"' _ "$dir/painted")
@@ -78,21 +82,23 @@ fi
 curl -fsSk --max-time 5 --pinnedpubkey "$pin" --cert "$dir/client.pem" --key "$dir/client-key.pem" "$url" >"$dir/launch.log"
 rtsp="$(sed -n 's|.*<sessionUrl0>\(rtspenc://127[.]0[.]0[.]1:[1-9][0-9]*\)</sessionUrl0>.*|\1|p' "$dir/launch.log")"
 [[ -n "$rtsp" ]]
-"$client" "$rtsp" "$dir/start.h264" "$dir/recovery.h264" --video-only >"$dir/client.log" 2>&1
+"$client" "$rtsp" "$dir/start.h264" "$dir/recovery.h264" "$client_mode" >"$dir/client.log" 2>&1
 ffmpeg -nostdin -v error -xerror -f h264 -i "$dir/start.h264" -frames:v 1 -pix_fmt gray -f rawvideo "$dir/decoded.gray"
-python3 - "$dir/decoded.gray" "$mode" <<'PY'
+python3 - "$dir/decoded.gray" "$mode" "$width" "$height" <<'PY'
 from pathlib import Path
 import sys
 data = Path(sys.argv[1]).read_bytes()
-assert len(data) == 640 * 360
+w, h = map(int, sys.argv[3:5])
+assert len(data) == w * h
 if sys.argv[2] == "virtual":
     assert min(data) >= 230, "decoded capture did not match the white Xvfb desktop"
 else:
-    upper = data[80 * 640:81 * 640]
+    upper = data[(h // 4) * w:(h // 4 + 1) * w]
     assert max(upper) - min(upper) > 100, "decoded source did not contain the expected luminance bars"
 PY
 printf 'stop\n' >&9
 wait "$launcher"
 launcher=
 if [[ "$mode" == virtual ]]; then [[ ! -S /tmp/.X11-unix/X83 ]]; fi
+cat "$dir/client.log" | grep -E 'Stock Moonlight (delivered|received)'
 echo "Verified the headless $mode source with the stock Moonlight client and clean teardown."
