@@ -108,6 +108,18 @@ fn unavailable_desktop_portal_fails_closed_before_discovery() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--input requires the local serve-portal chooser"));
 }
 
+#[test]
+fn private_kde_cannot_attach_to_the_callers_normal_desktop() {
+    let output = Command::new(BIN).arg("serve-kde")
+        .args(["unused-state", "127.0.0.1", "0", "0", "--encoder=gst-x264", "--input"])
+        .env_remove("APHELION_PRIVATE_KDE")
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .stdin(Stdio::null()).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must run inside the Aphelion launcher"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("READY"));
+}
+
 fn pair_request(address: SocketAddr, id: &str) -> TcpStream {
     let cert: String = include_bytes!("fixtures/client-cert.der").iter().map(|byte| format!("{byte:02X}")).collect();
     connect(address, &format!("/pair?phrase=getservercert&uniqueid={id}&devicename=test&salt={}&clientcert={cert}", "44".repeat(16)))

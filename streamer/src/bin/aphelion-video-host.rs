@@ -101,7 +101,7 @@ mod linux {
         if mdns_interface.is_some() { args.retain(|arg| !arg.starts_with("--mdns-interface=")); }
         let input_count = args.iter().filter(|arg| arg.as_str() == "--input").count();
         if input_count > 1 || (input_count == 1 && !matches!(args.first().map(String::as_str), Some("serve-portal" | "serve-kde"))) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--input requires the local portal chooser or the isolated KDE launcher").into());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--input requires the local serve-portal chooser or the isolated KDE launcher").into());
         }
         let input = input_count == 1;
         if input { args.retain(|arg| arg != "--input"); }
