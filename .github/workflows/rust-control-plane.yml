@@ -58,6 +58,14 @@ jobs:
       - name: Verify real Linux capture through the managed host and stock Moonlight
         run: timeout --kill-after=5s 75s dbus-run-session -- bash streamer/tests/headless_pipewire.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client"
 
+      - name: Install headless virtual desktop test dependencies (CI only)
+        run: sudo apt-get install --no-install-recommends -y xvfb xauth x11-utils x11-xserver-utils gstreamer1.0-plugins-good
+      - name: Verify the SSH-startable headless Aphelion host
+        run: |
+          set -euo pipefail
+          for mode in pattern virtual; do
+            timeout --kill-after=5s 75s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" "$mode"
+          done
       - name: Install isolated mDNS test dependencies
         run: sudo apt-get install --no-install-recommends -y avahi-daemon avahi-utils tcpdump python3-scapy
       - name: Verify opt-in Moonlight discovery and withdrawal on a private link

@@ -4,6 +4,9 @@ Aphelion is an independently developed, local-first Linux game-streaming host. I
 
 **Project status:** CI-verified Rust control-plane prototype with bounded worker restart/backoff, structured lifecycle diagnostics, bounded control-health RTT reporting, and versioned local IPC. A real phone Moonlight stream and a successful Ctrl+C stop through the supervisor-managed Syzygy process were observed by the maintainer. Aphelion still delegates all media handling to Syzygy; Milestone 2 media measurements and repeated target-host acceptance remain open.
 
+
+An experimental [SSH-startable headless host](docs/HEADLESS-STREAMING.md) provides a private test stream or a separate virtual X11 screen without sharing the main desktop.
+
 ## Initial direction
 
 - Preserve Moonlight client compatibility as the first protocol target.

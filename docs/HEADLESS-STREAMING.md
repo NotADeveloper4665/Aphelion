@@ -1,0 +1,52 @@
+# Run Aphelion headless from SSH
+
+This is an opt-in, video-only Aphelion host. It never shares the physical KDE
+desktop, does not use a Wayland portal, and does not start, stop, or reconfigure
+Syzygy. It does not implement zero-copy, remote keyboard/mouse, or audio.
+It reuses the standard authenticated Aphelion host and its existing private
+PipeWire source support. By default, only localhost can connect.
+
+## Try a remote connection with no virtual desktop dependencies
+
+Requirements on the host: the built `aphelion-video-host` binary, PipeWire,
+WirePlumber, GStreamer with `videotestsrc` and `pipewiresink`, OpenSSL, jq, and
+the ordinary shell/Linux tools checked by the script. Tailscale must already be
+connected on the host and Moonlight device. The script never installs packages,
+opens a firewall, changes Tailscale policy, or uses router port forwarding.
+
+From the repository on T1600:
+
+```sh
+cargo build -p aphelion-streamer --bin aphelion-video-host
+bash scripts/aphelion-headless.sh --test-pattern --tailscale
+```
+
+Enter the printed Tailscale IP and port (default `48989`) in Moonlight's
+**Add PC**. Set Moonlight to 720p, 60 FPS, and H.264. If Moonlight shows a PIN,
+wait for the terminal to print `PAIR ID` and enter `approve ID PIN` using the
+actual values. Launch the Desktop tile: it should show color bars. This is
+evidence of remote reachability and playback, not desktop capture. Use a
+private Tailscale connection that allows traffic between both devices; the
+launcher binds only to Tailscale's IPv4, with no public binding. Routine manual
+restarts keep the separate identity and paired devices in
+`~/.local/state/aphelion-headless`. Enter `stop` in the SSH terminal when done.
+
+## Stream a separate virtual screen
+
+If `Xvfb`, `xauth`, `xdpyinfo`, and GStreamer `ximagesrc` are already available,
+omit `--test-pattern`. Use `--` to start one X11 application you want on
+that screen. The screen is isolated from the physical session and is protected
+by its own cookie. This is a virtual X11 screen, not a GPU-rendered gaming
+desktop or a way to control the existing session. A bare screen can be blank;
+start an X11 app to see content. For example, where XTerm is already installed:
+
+```sh
+bash scripts/aphelion-headless.sh --tailscale -- xterm
+```
+
+Set both ends to the same resolution and frame rate. The default is 1280x720 at
+60 FPS; `--size` and `--fps` select another matching profile. The encoder starts
+in software; `--nvenc` selects the existing CPU-memory-to-NVENC path and fails
+if NVENC initialization fails. This switch does not make the display
+GPU-rendered or the capture zero-copy. The launcher never switches to the
+regular desktop on errors. Use `--help` for the local test and custom port options.

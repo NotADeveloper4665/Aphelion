@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Test the documented headless launcher through a pinned stock Moonlight client.
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true && $# == 2 ]] || exit 2
+client=$1 mode=$2
+[[ "$mode" == pattern || "$mode" == virtual ]] || exit 2
+dir="$(mktemp -d "${RUNNER_TEMP:?}/aphelion-headless.XXXXXX")"
+launcher=
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [[ -n "$launcher" ]]; then
+        printf 'stop\n' >&9 || :
+        wait "$launcher" 2>/dev/null || :
+    fi
+    if ((rc)); then
+        for f in "$dir"/{host,launch,client}.log; do
+            [[ ! -f "$f" ]] || { printf '== %s ==\n' "${f##*/}"; tail -n 50 "$f"; }
+        done
+    fi
+    rm -rf -- "$dir"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 124' INT TERM
+fixtures="$PWD/streamer/tests/fixtures"
+state="$dir/state"
+mkfifo "$dir/stdin"
+exec 9<>"$dir/stdin"
+args=(--state "$state" --size 640x360 --fps 60 --http 0 --https 0)
+if [[ "$mode" == pattern ]]; then
+    args+=(--test-pattern)
+else
+    args+=(--display :83 -- bash -c 'xsetroot -solid white && touch "$1"' _ "$dir/painted")
+fi
+bash -n scripts/aphelion-headless.sh
+bash scripts/aphelion-headless.sh "${args[@]}" <&9 9<&- >"$dir/host.log" 2>&1 &
+launcher=$!
+https=
+for _ in {1..200}; do
+    https="$(sed -n 's/^READY http=127[.]0[.]0[.]1:[0-9]* https=\(127[.]0[.]0[.]1:[0-9]*\)$/\1/p' "$dir/host.log" | head -1)"
+    [[ -z "$https" ]] || break
+    kill -0 "$launcher" 2>/dev/null || break
+    sleep .05
+done
+[[ -n "$https" ]]
+if [[ "$mode" == virtual ]]; then
+    [[ -f "$dir/painted" && -S /tmp/.X11-unix/X83 ]]
+    if DISPLAY=:83 XAUTHORITY=/dev/null timeout 2 xdpyinfo >/dev/null 2>&1; then
+        echo 'Private virtual display accepted an unauthenticated X11 connection'
+        exit 1
+    fi
+fi
+python3 - "$state" "$fixtures/client-cert.der" "$dir/server.der" <<'PY'
+import hashlib
+import pathlib
+import sys
+store = pathlib.Path(sys.argv[1])
+cert = pathlib.Path(sys.argv[2]).read_bytes()
+pathlib.Path(sys.argv[3]).write_bytes(bytes.fromhex((store / "server.identity").read_text().splitlines()[1]))
+client_id = b"ci-headless-launcher"
+name = b"Hosted Moonlight"
+filename = store / "clients" / (hashlib.sha256(client_id).hexdigest() + ".client")
+with filename.open("x", encoding="ascii") as output:
+    filename.chmod(0o600)
+    output.write(f"APHELION-MOONLIGHT-CLIENT 1\n{client_id.hex()}\n{name.hex()}\n{cert.hex()}\n")
+PY
+openssl x509 -inform DER -in "$fixtures/client-cert.der" -out "$dir/client.pem"
+openssl pkey -inform DER -in "$fixtures/client-key.pem" -out "$dir/client-key.pem"
+pin="sha256//$(openssl x509 -inform DER -in "$dir/server.der" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)"
+rikey="$(printf '31%.0s' {1..16})"
+url="https://$https/launch?appid=1&rikey=$rikey&rikeyid=-2&uniqueid=ci-headless-launcher"
+if curl -fsSk --max-time 5 --pinnedpubkey "$pin" "$url" >"$dir/no-cert.xml" 2>/dev/null \
+        && grep -q '<gamesession>1</gamesession>' "$dir/no-cert.xml"; then
+    echo 'Headless launcher allowed an unpaired launch'
+    exit 1
+fi
+curl -fsSk --max-time 5 --pinnedpubkey "$pin" --cert "$dir/client.pem" --key "$dir/client-key.pem" "$url" >"$dir/launch.log"
+rtsp="$(sed -n 's|.*<sessionUrl0>\(rtspenc://127[.]0[.]0[.]1:[1-9][0-9]*\)</sessionUrl0>.*|\1|p' "$dir/launch.log")"
+[[ -n "$rtsp" ]]
+"$client" "$rtsp" "$dir/start.h264" "$dir/recovery.h264" --video-only >"$dir/client.log" 2>&1
+ffmpeg -nostdin -v error -xerror -f h264 -i "$dir/start.h264" -frames:v 1 -pix_fmt gray -f rawvideo "$dir/decoded.gray"
+python3 - "$dir/decoded.gray" "$mode" <<'PY'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+assert len(data) == 640 * 360
+if sys.argv[2] == "virtual":
+    assert min(data) >= 230, "decoded capture did not match the white Xvfb desktop"
+else:
+    upper = data[80 * 640:81 * 640]
+    assert max(upper) - min(upper) > 100, "decoded source did not contain the expected luminance bars"
+PY
+printf 'stop\n' >&9
+wait "$launcher"
+launcher=
+if [[ "$mode" == virtual ]]; then [[ ! -S /tmp/.X11-unix/X83 ]]; fi
+echo "Verified the headless $mode source with the stock Moonlight client and clean teardown."
