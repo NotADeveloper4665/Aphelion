@@ -117,6 +117,7 @@ struct StockNegotiation {
     described: bool,
     ping_token: String,
     connect_token: NonZeroU32,
+    video_prepared: bool,
 }
 
 pub struct MoonlightRtspSession {
@@ -148,12 +149,18 @@ impl MoonlightRtspSession {
         connect_token: NonZeroU32,
     ) -> Self {
         let mut session = Self::with_media_ports(session_id, media_ports);
-        session.stock = Some(StockNegotiation { described: false, ping_token, connect_token });
+        session.stock = Some(StockNegotiation { described: false, ping_token, connect_token, video_prepared: false });
         session
     }
 
     pub(crate) fn stock_track_is_configured(&self, track: MediaTrack) -> bool {
         self.stock.is_some() && self.tracks & track.bit() != 0
+    }
+
+    pub(crate) fn mark_stock_video_prepared(&mut self) {
+        if let Some(stock) = &mut self.stock {
+            stock.video_prepared = true;
+        }
     }
 
     pub(crate) fn stock_control_v2_ready(&self) -> bool {
@@ -372,7 +379,12 @@ impl MoonlightRtspSession {
                 if !has_session {
                     return result(seq, 454, "Session Not Found", SessionEvent::None, false);
                 }
-                return result(seq, 503, "Media Pipeline Unavailable", SessionEvent::None, false);
+                if !stock.video_prepared {
+                    return result(seq, 503, "Media Pipeline Unavailable", SessionEvent::None, false);
+                }
+                self.state = SessionState::Playing;
+                output.event = SessionEvent::PlaybackStarted;
+                output.response.headers.push(("Session".into(), self.session_id.clone()));
             }
             "TEARDOWN" if has_session => {
                 self.state = SessionState::Closed;

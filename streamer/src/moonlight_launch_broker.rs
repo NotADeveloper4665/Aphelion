@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     io,
     net::{IpAddr, SocketAddr, TcpListener},
-    sync::{Arc, Mutex, TryLockError},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -14,6 +14,7 @@ use rand::{distributions::Alphanumeric, rngs::OsRng, Rng};
 use subtle::ConstantTimeEq;
 
 use crate::{
+    capture::{CaptureConfig, FrameSource, PipeWireCapture},
     http::HttpRequest,
     moonlight_control::{ControlEndpoint, EndpointEvent},
     moonlight_control_v2::ControlReceiver,
@@ -21,6 +22,8 @@ use crate::{
     moonlight_launch::MoonlightLaunchCrypto,
     moonlight_pairing::PairedClient,
     moonlight_rtsp_crypto::MoonlightRtspCipher,
+    moonlight_sdp::MoonlightStreamProfile,
+    pipeline::{PipelineError, PipelineHealth, PipelineStep, PreparedStockVideo, SoftwareVideoPipeline},
     moonlight_session::{MediaTrack, MoonlightMediaPorts, MoonlightRtspSession, SessionEvent, SessionState},
     moonlight_video::ReservedUdpPortPair,
     rtsp_connection::{serve_encrypted_rtsp_transaction, RtspConnectionError},
@@ -35,6 +38,49 @@ const MAX_USED_KEYS: usize = 16_384;
 pub struct MoonlightLaunchBroker {
     local_ip: IpAddr,
     state: Mutex<BrokerState>,
+    video_source: Option<VideoFactory>,
+}
+
+type RuntimeError = Box<dyn std::error::Error + Send + Sync>;
+type RuntimeSource = Box<dyn FrameSource + Send>;
+type VideoFactory = Box<dyn Fn(AppId, &MoonlightStreamProfile) -> Result<RuntimeSource, RuntimeError> + Send + Sync>;
+
+#[derive(Default)]
+struct PlaybackLease {
+    running: AtomicBool,
+    stopped: AtomicBool,
+}
+
+impl PlaybackLease {
+    fn live(&self, now: Instant, expires: Instant) -> bool {
+        !self.stopped.load(Ordering::Acquire) && (now < expires || self.running.load(Ordering::Acquire))
+    }
+}
+
+/// Move this handle to a dedicated media thread. It owns the prepared encoder,
+/// assigned source, and the original server UDP reservation for this launch.
+pub struct StockVideoSession {
+    pub client_id: String,
+    pub app_id: AppId,
+    worker: SoftwareVideoPipeline<RuntimeSource>,
+    lifecycle: Arc<PlaybackLease>,
+}
+impl StockVideoSession {
+    pub fn pump_once(&mut self) -> Result<Option<PipelineStep>, PipelineError> {
+        if self.lifecycle.stopped.load(Ordering::Acquire) { return Ok(None); }
+        match self.worker.pump_once() {
+            Ok(step) => Ok(Some(step)),
+            Err(error) => {
+                self.lifecycle.stopped.store(true, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn health(&self) -> PipelineHealth { self.worker.health() }
+}
+impl Drop for StockVideoSession {
+    fn drop(&mut self) { self.lifecycle.stopped.store(true, Ordering::Release); }
 }
 
 #[derive(Default)]
@@ -46,6 +92,7 @@ struct Slot {
     client_id: String,
     expires: Instant,
     state: Arc<Mutex<Launch>>,
+    lifecycle: Arc<PlaybackLease>,
 }
 struct Launch {
     client_id: String,
@@ -56,11 +103,18 @@ struct Launch {
     cipher: MoonlightRtspCipher,
     session: MoonlightRtspSession,
     media: LaunchMedia,
+    prepared_video: Option<PreparedStockVideo<RuntimeSource>>,
+    play_acknowledged: bool,
+    control_authenticated: bool,
+    lifecycle: Arc<PlaybackLease>,
     expires: Instant,
+}
+impl Drop for Launch {
+    fn drop(&mut self) { self.lifecycle.stopped.store(true, Ordering::Release); }
 }
 
 struct LaunchMedia {
-    video: ReservedUdpPortPair,
+    video: Option<ReservedUdpPortPair>,
     audio: ReservedUdpPortPair,
     control: ControlEndpoint,
     ping_token: [u8; 16],
@@ -79,16 +133,19 @@ impl LaunchMedia {
         for (byte, random) in ping_token.iter_mut().zip(OsRng.sample_iter(Alphanumeric)) {
             *byte = random;
         }
-        Ok(Self { video, audio, control, ping_token, video_peer: None, audio_peer: None })
+        Ok(Self { video: Some(video), audio, control, ping_token, video_peer: None, audio_peer: None })
     }
 
     fn ports(&self) -> MoonlightMediaPorts {
-        MoonlightMediaPorts { video: self.video.ports(), audio: self.audio.ports(), control: self.control.ports() }
+        MoonlightMediaPorts { video: self.video.as_ref().expect("ports assigned before taking video").ports(), audio: self.audio.ports(), control: self.control.ports() }
     }
 
     fn poll_track(&mut self, track: MediaTrack, expected_ip: IpAddr) -> io::Result<Option<SocketAddr>> {
         let (socket, peer) = match track {
-            MediaTrack::Video => (self.video.rtp_socket(), &mut self.video_peer),
+            MediaTrack::Video => {
+                let Some(video) = &self.video else { return Ok(None); };
+                (video.rtp_socket(), &mut self.video_peer)
+            },
             MediaTrack::Audio => (self.audio.rtp_socket(), &mut self.audio_peer),
             MediaTrack::Control => return Ok(None),
         };
@@ -142,6 +199,7 @@ pub struct LaunchTransaction {
     pub app_id: AppId,
     pub key_id: u32,
     pub event: Option<SessionEvent>,
+    pub video_prepare_error: Option<String>,
 }
 
 impl MoonlightLaunchBroker {
@@ -151,7 +209,25 @@ impl MoonlightLaunchBroker {
         if local_ip.is_unspecified() || local_ip.is_multicast() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "RTSP requires a concrete unicast address"));
         }
-        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()) })
+        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None })
+    }
+
+    /// Opt in for one desktop app and a node already authorized by the local UI.
+    /// The caller must drive RTSP/ENet/UDP polls and run ready video on a media thread.
+    pub fn with_authorized_pipewire(mut self, desktop_app: AppId, node_id: u32) -> io::Result<Self> {
+        if node_id == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "authorized PipeWire node ID must be nonzero"));
+        }
+        self.video_source = Some(Box::new(move |app, profile| {
+            if app != desktop_app {
+                return Err(Box::new(io::Error::new(io::ErrorKind::NotFound, "app has no authorized desktop source")));
+            }
+            let source = PipeWireCapture::spawn(CaptureConfig {
+                node_id, width: profile.width, height: profile.height, frames_per_second: profile.frames_per_second,
+            })?;
+            Ok(Box::new(source))
+        }));
+        Ok(self)
     }
 
     pub(crate) fn launch(
@@ -190,7 +266,7 @@ impl MoonlightLaunchBroker {
             return launch_failure(HttpStatus::InternalServerError, 500);
         };
         let now = Instant::now();
-        state.launches.retain(|lease| lease.expires > now);
+        state.launches.retain(|lease| lease.lifecycle.live(now, lease.expires));
         if state.used_keys.contains(&key_hash) {
             return launch_failure(HttpStatus::BadRequest, 400);
         }
@@ -218,6 +294,7 @@ impl MoonlightLaunchBroker {
         let client_id = client.client_id().to_owned();
         let expires = Instant::now() + LAUNCH_LIFETIME;
         let session_id = format!("{:032x}", rand::random::<u128>());
+        let lifecycle = Arc::new(PlaybackLease::default());
         state.used_keys.insert(key_hash);
         state.launches.push(Slot {
             client_id: client_id.clone(),
@@ -225,8 +302,10 @@ impl MoonlightLaunchBroker {
             state: Arc::new(Mutex::new(Launch {
                 client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener, cipher,
                 session: MoonlightRtspSession::for_stock_client(session_id, media.ports(), ping_token, connect_token),
-                media, expires,
+                media, prepared_video: None, play_acknowledged: false, control_authenticated: false,
+                lifecycle: lifecycle.clone(), expires,
             })),
+            lifecycle,
         });
         HttpResponse::xml(HttpStatus::Ok, format!(
             "<root status_code=\"200\"><gamesession>1</gamesession><sessionUrl0>rtspenc://{address}</sessionUrl0></root>"
@@ -243,7 +322,7 @@ impl MoonlightLaunchBroker {
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Poisoned(_)) => return Err(lock_error()),
             };
-            if launch.expires <= Instant::now() || launch.session.state() == SessionState::Closed {
+            if !launch.lifecycle.live(Instant::now(), launch.expires) || launch.session.state() == SessionState::Closed {
                 continue;
             }
             let (mut stream, peer) = match launch.listener.accept() {
@@ -255,14 +334,37 @@ impl MoonlightLaunchBroker {
                 continue;
             }
             stream.set_nonblocking(false).map_err(RtspConnectionError::Io)?;
-            let timeout = launch.expires.saturating_duration_since(Instant::now()).min(TRANSACTION_TIMEOUT);
+            let timeout = if launch.lifecycle.running.load(Ordering::Acquire) {
+                TRANSACTION_TIMEOUT
+            } else {
+                launch.expires.saturating_duration_since(Instant::now()).min(TRANSACTION_TIMEOUT)
+            };
             let Launch { ref mut session, ref mut cipher, .. } = *launch;
             let event = serve_encrypted_rtsp_transaction(&mut stream, session, cipher, timeout)?;
+            let mut video_prepare_error = None;
+            if matches!(event, Some(SessionEvent::Announced)) {
+                if let Some(factory) = &self.video_source {
+                    let profile = launch.session.stream_profile().expect("ANNOUNCE validates profile");
+                    match factory(launch.app_id, profile).and_then(|source| PreparedStockVideo::prepare(source, profile)) {
+                        Ok(prepared) => {
+                            launch.prepared_video = Some(prepared);
+                            launch.session.mark_stock_video_prepared();
+                        }
+                        Err(error) => video_prepare_error = Some(error.to_string()),
+                    }
+                }
+            }
+            if matches!(event, Some(SessionEvent::PlaybackStarted)) {
+                // The RTSP adapter returns only after writing and closing the
+                // PLAY response. Control and the destination may arrive later.
+                launch.play_acknowledged = true;
+            }
             let info = LaunchTransaction {
                 client_id: launch.client_id.clone(), app_id: launch.app_id,
-                key_id: launch.key_id, event,
+                key_id: launch.key_id, event, video_prepare_error,
             };
             let closed = launch.session.state() == SessionState::Closed;
+            if closed { launch.lifecycle.stopped.store(true, Ordering::Release); }
             drop(launch);
             if closed {
                 self.state.lock().map_err(|_| lock_error())?.launches
@@ -284,7 +386,7 @@ impl MoonlightLaunchBroker {
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Poisoned(_)) => return Err(lock_error()),
             };
-            if launch.expires <= Instant::now() || launch.session.state() == SessionState::Closed {
+            if !launch.lifecycle.live(Instant::now(), launch.expires) || launch.session.state() == SessionState::Closed {
                 continue;
             }
             let expected = launch.expected_peer;
@@ -308,7 +410,7 @@ impl MoonlightLaunchBroker {
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Poisoned(_)) => return Err(lock_error()),
             };
-            if launch.expires <= Instant::now() || launch.session.state() == SessionState::Closed
+            if !launch.lifecycle.live(Instant::now(), launch.expires) || launch.session.state() == SessionState::Closed
                 || !launch.session.stock_control_v2_ready()
             {
                 continue;
@@ -317,8 +419,14 @@ impl MoonlightLaunchBroker {
             let event = launch.media.control.poll(expected).map_err(RtspConnectionError::Io)?;
             let (address, state) = match event {
                 Some(EndpointEvent::Admitted(address)) => (address, ControlPeerState::Connected),
-                Some(EndpointEvent::StartupAuthenticated(address)) => (address, ControlPeerState::StartupAuthenticated),
-                Some(EndpointEvent::Disconnected(address)) => (address, ControlPeerState::Disconnected),
+                Some(EndpointEvent::StartupAuthenticated(address)) => {
+                    launch.control_authenticated = true;
+                    (address, ControlPeerState::StartupAuthenticated)
+                }
+                Some(EndpointEvent::Disconnected(address)) => {
+                    launch.lifecycle.stopped.store(true, Ordering::Release);
+                    (address, ControlPeerState::Disconnected)
+                }
                 Some(EndpointEvent::Rejected) | None => continue,
             };
             peers.push(ControlPeer { client_id: launch.client_id.clone(), app_id: launch.app_id, address, state });
@@ -326,10 +434,45 @@ impl MoonlightLaunchBroker {
         Ok(peers)
     }
 
+    /// Claim one ready video launch. Success requires acknowledged PLAY,
+    /// verified encrypted startup, and the observed video ping endpoint; no
+    /// packet can leave before those gates. The reservation transfers once.
+    pub fn take_ready_video(&self) -> Result<Option<StockVideoSession>, RuntimeError> {
+        for slot in self.active_launches()? {
+            let mut launch = match slot.try_lock() {
+                Ok(launch) => launch,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(Box::new(lock_error())),
+            };
+            if !launch.lifecycle.live(Instant::now(), launch.expires) || !launch.play_acknowledged
+                || !launch.control_authenticated
+            {
+                continue;
+            }
+            let (Some(peer), Some(_), Some(_)) = (launch.media.video_peer, &launch.prepared_video, &launch.media.video) else { continue; };
+            let prepared = launch.prepared_video.take().expect("checked preparation");
+            let reservation = launch.media.video.take().expect("checked reservation");
+            let worker = match prepared.attach(reservation, peer) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    launch.lifecycle.stopped.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            };
+            launch.lifecycle.running.store(true, Ordering::Release);
+            return Ok(Some(StockVideoSession {
+                client_id: launch.client_id.clone(),
+                app_id: launch.app_id,
+                worker, lifecycle: launch.lifecycle.clone(),
+            }));
+        }
+        Ok(None)
+    }
+
     fn active_launches(&self) -> Result<Vec<Arc<Mutex<Launch>>>, RtspConnectionError> {
         let mut state = self.state.lock().map_err(|_| lock_error())?;
         let now = Instant::now();
-        state.launches.retain(|lease| lease.expires > now);
+        state.launches.retain(|lease| lease.lifecycle.live(now, lease.expires));
         Ok(state.launches.iter().map(|slot| slot.state.clone()).collect())
     }
 }
@@ -376,7 +519,16 @@ mod tests {
     }
 
     #[test]
-    fn paired_launch_negotiates_stock_rtsp_and_binds_real_udp_peer_without_claiming_playback() {
+    fn paired_launch_negotiates_stock_rtsp_without_claiming_unattached_playback() {
+        exercise_stock_launch(false);
+    }
+
+    #[test]
+    fn attached_stock_launch_delivers_ffmpeg_h264_from_the_advertised_udp_socket() {
+        exercise_stock_launch(true);
+    }
+
+    fn exercise_stock_launch(attach_video: bool) {
         const SERVER_CERT: &[u8] = include_bytes!("../tests/fixtures/server-cert.der");
         const SERVER_KEY: &[u8] = include_bytes!("../tests/fixtures/server-key.der");
         const CLIENT_CERT: &[u8] = include_bytes!("../tests/fixtures/client-cert.der");
@@ -399,7 +551,23 @@ mod tests {
         let discovery = Arc::new(MoonlightDiscovery::new(17, "Aphelion".into(), vec![
             DiscoveryApp { id: app_id, title: "Desktop".into() },
         ]).unwrap());
-        let broker = Arc::new(MoonlightLaunchBroker::new("127.0.0.1".parse().unwrap()).unwrap());
+        let mut broker = MoonlightLaunchBroker::new("127.0.0.1".parse().unwrap()).unwrap();
+        if attach_video {
+            broker.video_source = Some(Box::new(|_, profile| {
+                struct FixtureFrames(u32, u32, u8);
+                impl FrameSource for FixtureFrames {
+                    fn next_frame(&mut self) -> Result<crate::capture::CapturedFrame, crate::capture::CaptureError> {
+                        self.2 = self.2.wrapping_add(9);
+                        Ok(crate::capture::CapturedFrame {
+                            width: self.0, height: self.1, received_at: Instant::now(),
+                            bgra: vec![self.2; self.0 as usize * self.1 as usize * 4].into(),
+                        })
+                    }
+                }
+                Ok(Box::new(FixtureFrames(profile.width, profile.height, 0)))
+            }));
+        }
+        let broker = Arc::new(broker);
         let tls_config = Arc::new(ClientConfig::builder().dangerous().with_custom_certificate_verifier(
             Arc::new(TestServerCertVerifier(CertificateDer::from(SERVER_CERT.to_vec()))),
         ).with_client_auth_cert(
@@ -450,6 +618,7 @@ mod tests {
             assert_eq!(transaction.client_id, "verified-phone");
             assert_eq!(transaction.app_id, app_id);
             assert_eq!(transaction.key_id, u32::MAX - 1);
+            assert!(transaction.video_prepare_error.is_none(), "{:?}", transaction.video_prepare_error);
             let mut wire = Vec::new();
             client.read_to_end(&mut wire).unwrap();
             assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), sequence);
@@ -487,22 +656,7 @@ mod tests {
         }
         assert!(!video.contains("client_port"));
 
-        let client_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        client_udp.send_to(&[0; 20], (address.ip(), video_port)).unwrap();
-        assert!(broker.poll_media_peers().unwrap().is_empty());
-        let token = header(&video, "X-SS-Ping-Payload: ");
-        let mut ping = token.as_bytes().to_vec();
-        ping.extend_from_slice(&1_u32.to_be_bytes());
-        client_udp.send_to(&ping, (address.ip(), video_port)).unwrap();
-        let peers = broker.poll_media_peers().unwrap();
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].address, client_udp.local_addr().unwrap());
-        assert_eq!(peers[0].track, MediaTrack::Video);
-        assert_eq!(peers[0].client_id, "verified-phone");
-        client_udp.send_to(&ping, (address.ip(), video_port)).unwrap();
-        assert!(broker.poll_media_peers().unwrap().is_empty());
-
-        let sdp = "v=0\r\na=x-nv-video[0].clientViewportWd:1920\r\na=x-nv-video[0].clientViewportHt:1080\r\na=x-nv-video[0].maxFPS:60\r\na=x-nv-video[0].packetSize:1200\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:30000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\n";
+        let sdp = "v=0\r\na=x-nv-video[0].clientViewportWd:64\r\na=x-nv-video[0].clientViewportHt:48\r\na=x-nv-video[0].maxFPS:60\r\na=x-nv-video[0].packetSize:1200\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:30000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\n";
         let session_header = format!("Session: {session}\r\n");
         let announce_headers = format!("{session_header}Content-Type: application/sdp\r\n");
         let (legacy, event) = transact(6, "ANNOUNCE", "*", &announce_headers, sdp);
@@ -513,8 +667,14 @@ mod tests {
         assert!(announce.starts_with("RTSP/1.0 200 OK"));
         assert_eq!(event, Some(SessionEvent::Announced));
         let (play, event) = transact(8, "PLAY", "/", &session_header, "");
-        assert!(play.starts_with("RTSP/1.0 503 Media Pipeline Unavailable"));
-        assert_eq!(event, None);
+        if attach_video {
+            assert!(play.starts_with("RTSP/1.0 200 OK"));
+            assert_eq!(event, Some(SessionEvent::PlaybackStarted));
+        } else {
+            assert!(play.starts_with("RTSP/1.0 503 Media Pipeline Unavailable"));
+            assert_eq!(event, None);
+        }
+        assert!(broker.take_ready_video().unwrap().is_none(), "PLAY alone cannot send");
 
         let control_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let control_source = control_socket.local_addr().unwrap();
@@ -562,6 +722,53 @@ mod tests {
         assert_eq!(startup.len(), 1);
         assert_eq!(startup[0].state, ControlPeerState::StartupAuthenticated);
         assert_eq!(startup[0].client_id, "verified-phone");
+        assert!(broker.take_ready_video().unwrap().is_none(), "startup without the ping cannot send");
+        let client_udp = (0..128).find_map(|_| {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            (socket.local_addr().unwrap().port() % 2 == 1).then_some(socket)
+        }).expect("an odd ephemeral client UDP port");
+        client_udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client_udp.send_to(&[0; 20], (address.ip(), video_port)).unwrap();
+        assert!(broker.poll_media_peers().unwrap().is_empty());
+        let token = header(&video, "X-SS-Ping-Payload: ");
+        let mut ping = token.as_bytes().to_vec();
+        ping.extend_from_slice(&1_u32.to_be_bytes());
+        client_udp.send_to(&ping, (address.ip(), video_port)).unwrap();
+        let peers = broker.poll_media_peers().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].address, client_udp.local_addr().unwrap());
+        assert_eq!(peers[0].track, MediaTrack::Video);
+        assert_eq!(peers[0].client_id, "verified-phone");
+        client_udp.send_to(&ping, (address.ip(), video_port)).unwrap();
+        assert!(broker.poll_media_peers().unwrap().is_empty());
+
+
+        if attach_video {
+            let mut video = broker.take_ready_video().unwrap().expect("verified stock video handoff");
+            assert_eq!(video.client_id, "verified-phone");
+            assert_eq!(video.app_id, app_id);
+            assert!(broker.take_ready_video().unwrap().is_none(), "video reservation can only transfer once");
+            let sent = (0..10).find_map(|_| match video.pump_once().unwrap() {
+                Some(PipelineStep::Sent { stats, .. }) => Some(stats),
+                Some(PipelineStep::Buffered) => None,
+                None => panic!("video worker stopped early"),
+            }).expect("FFmpeg should encode and send at least one frame");
+            let mut bytes = [0; 2048];
+            let (len, sender) = client_udp.recv_from(&mut bytes).unwrap();
+            assert_eq!(sender, SocketAddr::new(address.ip(), video_port));
+            assert!(len > 32 && sent.packets > 0);
+            assert_eq!(bytes[0] >> 6, 2, "RTP version");
+            assert!(video.health().sent_frames > 0);
+            let (teardown, event) = transact(9, "TEARDOWN", "/", &session_header, "");
+            assert!(teardown.starts_with("RTSP/1.0 200 OK"));
+            assert_eq!(event, Some(SessionEvent::Teardown));
+            drop(slot);
+            assert_eq!(video.pump_once().unwrap(), None);
+            assert!(TcpStream::connect(address).is_err());
+            assert!(launch(4).contains("<gamesession>0</gamesession>"));
+            return;
+        }
+        assert!(broker.take_ready_video().unwrap().is_none(), "unattached broker never starts video");
 
         drop(slot);
         broker.state.lock().unwrap().launches[0].expires = Instant::now();

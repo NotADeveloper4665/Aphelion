@@ -2,10 +2,10 @@
 //! sender. The caller must complete client authentication/session negotiation first and
 //! supply the negotiated peer, cipher, and client capabilities.
 
-use std::{net::IpAddr, time::{Duration, Instant}};
+use std::{net::{IpAddr, SocketAddr}, time::{Duration, Instant}};
 
 use crate::{
-    capture::{CaptureError, FrameSource},
+    capture::{CaptureError, CapturedFrame, FrameSource},
     encoder::{EncodedAccessUnit, EncoderError, FfmpegH264Encoder},
     moonlight_video::{
         MoonlightSendError, MoonlightSendStats, MoonlightUdpSender, MoonlightVideoConfig,
@@ -65,9 +65,57 @@ impl std::fmt::Display for PipelineError {
 
 impl std::error::Error for PipelineError {}
 
+/// Preflight the real encoder and capture source without presenting frames or
+/// assuming the client UDP endpoint. The stock client pings after PLAY.
+pub(crate) struct PreparedStockVideo<S: FrameSource> {
+    source: S,
+    encoder: FfmpegH264Encoder,
+    config: MoonlightVideoConfig,
+    first_frame: CapturedFrame,
+    width: u32,
+    height: u32,
+}
+
+impl<S: FrameSource> PreparedStockVideo<S> {
+    pub(crate) fn prepare(
+        mut source: S, profile: &MoonlightStreamProfile,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if profile.codec != VideoCodec::H264 || profile.video_encryption_enabled() {
+            return Err(Box::new(PipelineError::SessionNotReady("stock runtime supports unencrypted H.264 video only")));
+        }
+        let video_config = MoonlightVideoConfig {
+            shard_size: profile.packet_size as usize,
+            ..MoonlightVideoConfig::default()
+        }.apply_session_profile(profile, false)?;
+        let encoder = FfmpegH264Encoder::spawn(EncoderConfig {
+            width: profile.width, height: profile.height,
+            frames_per_second: profile.frames_per_second, bitrate_kbps: profile.bitrate_kbps,
+        })?;
+        let first_frame = source.next_frame().map_err(PipelineError::Capture)?;
+        if first_frame.width != profile.width || first_frame.height != profile.height
+            || first_frame.bgra.len() != profile.width as usize * profile.height as usize * 4
+        {
+            return Err(Box::new(PipelineError::ConfigurationMismatch));
+        }
+        Ok(Self { source, encoder, config: video_config, first_frame, width: profile.width, height: profile.height })
+    }
+
+    pub(crate) fn attach(
+        self, reserved: ReservedUdpPortPair, peer: SocketAddr,
+    ) -> Result<SoftwareVideoPipeline<S>, Box<dyn std::error::Error + Send + Sync>> {
+        let sender = MoonlightUdpSender::bind_for_observed_peer(reserved, peer, self.config)?;
+        let mut pipeline = SoftwareVideoPipeline::new(
+            self.source, self.encoder, sender, self.width, self.height, self.width, self.height,
+        )?;
+        pipeline.first_frame = Some(self.first_frame);
+        Ok(pipeline)
+    }
+}
+
 /// Synchronous producer path. Keep `pump_once` on a dedicated media thread.
 pub struct SoftwareVideoPipeline<S: FrameSource> {
     source: S,
+    first_frame: Option<CapturedFrame>,
     encoder: FfmpegH264Encoder,
     sender: MoonlightUdpSender,
     stream_epoch: Instant,
@@ -179,7 +227,7 @@ impl<S: FrameSource> SoftwareVideoPipeline<S> {
             return Err(PipelineError::ConfigurationMismatch);
         }
         Ok(Self {
-            source, encoder, sender, stream_epoch: Instant::now(),
+            source, first_frame: None, encoder, sender, stream_epoch: Instant::now(),
             submitted_frames: 0, next_frame_index: 0,
             health: PipelineHealth::default(), latest_frame_received_at: None,
         })
@@ -188,7 +236,7 @@ impl<S: FrameSource> SoftwareVideoPipeline<S> {
     /// Captures and submits one frame, then sends an access unit if FFmpeg has completed
     /// one. AUD framing means the first output commonly becomes available after frame 2.
     pub fn pump_once(&mut self) -> Result<PipelineStep, PipelineError> {
-        let frame = match self.source.next_frame() {
+        let frame = match self.first_frame.take().map_or_else(|| self.source.next_frame(), Ok) {
             Ok(frame) => frame,
             Err(error) => {
                 self.health.capture_failures = self.health.capture_failures.saturating_add(1);

@@ -215,6 +215,22 @@ impl MoonlightUdpSender {
         )
     }
 
+    /// Stock Moonlight sends an authenticated ping from the actual UDP port.
+    /// It can be odd or ephemeral and is not the placeholder RTSP port pair.
+    pub(crate) fn bind_for_observed_peer(
+        pair: ReservedUdpPortPair,
+        destination: SocketAddr,
+        config: MoonlightVideoConfig,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if destination.port() == 0 || destination.ip().is_unspecified() || destination.ip().is_multicast() {
+            return Err(Box::new(io::Error::new(io::ErrorKind::InvalidInput, "invalid observed video peer")));
+        }
+        if config.encryption_required {
+            return Err(Box::new(MoonlightPacketError::EncryptionRequired));
+        }
+        Self::bind_reserved(pair, destination, config, None).map(|(sender, _)| sender)
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.socket.local_addr() }
 
     pub fn send_access_unit(

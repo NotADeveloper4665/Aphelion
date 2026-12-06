@@ -12,6 +12,9 @@ use std::{
     time::Instant,
 };
 
+#[cfg(target_os = "linux")]
+use std::{os::fd::AsFd, time::Duration};
+
 const CAPTURE_QUEUE_DEPTH: usize = 2;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
@@ -83,6 +86,12 @@ impl std::error::Error for CaptureError {}
 /// A synchronous, fixed-format frame source. Run it on a dedicated media thread.
 pub trait FrameSource {
     fn next_frame(&mut self) -> Result<CapturedFrame, CaptureError>;
+}
+
+impl<T: FrameSource + ?Sized> FrameSource for Box<T> {
+    fn next_frame(&mut self) -> Result<CapturedFrame, CaptureError> {
+        (**self).next_frame()
+    }
 }
 
 /// Latest-frame fan-out for one capture owner and multiple per-session consumers.
@@ -192,7 +201,11 @@ impl FrameSource for PipeWireCapture {
     fn next_frame(&mut self) -> Result<CapturedFrame, CaptureError> {
         let mut bgra = vec![0; self.frame_bytes];
         let mut received = 0;
+        #[cfg(target_os = "linux")]
+        let deadline = Instant::now() + Duration::from_secs(3);
         while received < bgra.len() {
+            #[cfg(target_os = "linux")]
+            wait_for_capture_pipe(&self.stdout, deadline).map_err(CaptureError::Read)?;
             match self.stdout.read(&mut bgra[received..]) {
                 Ok(0) if received == 0 => {
                     let status = self.child.try_wait().map_err(CaptureError::Read)?;
@@ -205,6 +218,25 @@ impl FrameSource for PipeWireCapture {
             }
         }
         Ok(CapturedFrame { width: self.config.width, height: self.config.height, received_at: Instant::now(), bgra: bgra.into() })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_capture_pipe(stdout: &ChildStdout, deadline: Instant) -> io::Result<()> {
+    use nix::{errno::Errno, poll::{poll, PollFd, PollFlags}};
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "PipeWire frame deadline expired"));
+        }
+        let mut fd = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+        let millis = remaining.as_millis().clamp(1, u16::MAX.into()) as u16;
+        match poll(&mut fd, millis) {
+            Ok(0) => continue,
+            Ok(_) => return Ok(()), // EOF/HUP also wakes poll; read reports it.
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
+        }
     }
 }
 
