@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && $# == 2 ]] || exit 2
 client=$1 mode=$2
-[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p ]] || exit 2
+[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb ]] || exit 2
 dir="$(mktemp -d "${RUNNER_TEMP:?}/aphelion-headless.XXXXXX")"
 launcher=
 cleanup() {
@@ -27,13 +27,16 @@ fixtures="$PWD/streamer/tests/fixtures"
 state="$dir/state"
 mkfifo "$dir/stdin"
 exec 9<>"$dir/stdin"
-width=640 height=360 client_mode=--video-only
-if [[ "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p ]]; then
+width=640 height=360 client_mode=--video-only virtual=0
+if [[ "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb ]]; then
     width=1280 height=720 client_mode=--720p-remote
 fi
-args=(--state "$state" --size "${width}x${height}" --fps 60 --http 0 --https 0)
-if [[ "$mode" == gst-encoded-720p ]]; then args+=(--gst-x264); fi
-if [[ "$mode" != virtual ]]; then
+canvas="${width}x${height}"
+if [[ "$mode" == gst-encoded-xvfb ]]; then canvas=960x540; fi
+args=(--state "$state" --size "$canvas" --fps 60 --http 0 --https 0)
+if [[ "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb ]]; then args+=(--gst-x264); fi
+if [[ "$mode" == virtual || "$mode" == gst-encoded-xvfb ]]; then virtual=1; fi
+if ((!virtual)); then
     args+=(--test-pattern)
 else
     args+=(--display :83 -- bash -c 'xsetroot -solid white && touch "$1"' _ "$dir/painted")
@@ -49,7 +52,10 @@ for _ in {1..200}; do
     sleep .05
 done
 [[ -n "$https" ]]
-if [[ "$mode" == virtual ]]; then
+if [[ "$mode" == gst-encoded-xvfb ]]; then
+    grep -Fxq 'Capture: direct Xvfb (no PipeWire relay)' "$dir/host.log"
+fi
+if ((virtual)); then
     [[ -f "$dir/painted" && -S /tmp/.X11-unix/X83 ]]
     if DISPLAY=:83 XAUTHORITY=/dev/null timeout 2 xdpyinfo >/dev/null 2>&1; then
         echo 'Private virtual display accepted an unauthenticated X11 connection'
@@ -91,7 +97,7 @@ import sys
 data = Path(sys.argv[1]).read_bytes()
 w, h = map(int, sys.argv[3:5])
 assert len(data) == w * h
-if sys.argv[2] == "virtual":
+if sys.argv[2] in {"virtual", "gst-encoded-xvfb"}:
     assert min(data) >= 230, "decoded capture did not match the white Xvfb desktop"
 else:
     upper = data[(h // 4) * w:(h // 4 + 1) * w]
@@ -100,6 +106,6 @@ PY
 printf 'stop\n' >&9
 wait "$launcher"
 launcher=
-if [[ "$mode" == virtual ]]; then [[ ! -S /tmp/.X11-unix/X83 ]]; fi
+if ((virtual)); then [[ ! -S /tmp/.X11-unix/X83 ]]; fi
 cat "$dir/client.log" | grep -E 'Stock Moonlight (delivered|received)'
 echo "Verified the headless $mode source with the stock Moonlight client and clean teardown."

@@ -71,6 +71,8 @@ while (($#)); do
         *) die "unknown argument: $1" ;;
     esac
 done
+direct_xvfb=0
+if ((!pattern)) && [[ "${encoder[0]:-}" == --encoder=gst-* ]]; then direct_xvfb=1; fi
 [[ "$display" =~ ^:([1-9][0-9]{1,3})$ ]] || die "display must be a dedicated local number from :10 through :9999"
 display_num=${display#:}
 [[ "$size" =~ ^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$ ]] || die "invalid --size"
@@ -82,10 +84,15 @@ for port in "$http" "$https"; do
 done
 [[ "$http" != "$https" || "$http" == 0 ]] || die "HTTP and HTTPS ports must differ"
 [[ -x "$host" ]] || die "missing host binary: $host (build aphelion-video-host first)"
-for c in pipewire wireplumber pw-dump jq gst-launch-1.0 gst-inspect-1.0 openssl timeout flock; do
+commands=(gst-launch-1.0 gst-inspect-1.0 openssl timeout flock)
+elements=()
+if ((!direct_xvfb)); then
+    commands+=(pipewire wireplumber pw-dump jq)
+    elements+=(pipewiresink)
+fi
+for c in "${commands[@]}"; do
     command -v "$c" >/dev/null || die "missing command: $c (nothing was installed)"
 done
-elements=(pipewiresink)
 if ((pattern)); then
     (("${#app[@]}" == 0)) || die "an application needs the virtual screen, not --test-pattern"
     elements+=(videotestsrc)
@@ -175,47 +182,57 @@ if ((!pattern)); then
     fi
 fi
 
-mkdir -m 700 -- "$work"/{runtime,config,cache,pw-state}
-export XDG_RUNTIME_DIR="$work/runtime" XDG_CONFIG_HOME="$work/config"
-export XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/pw-state"
-unset PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR PIPEWIRE_CONFIG_DIR
-pipewire 8>&- >"$work/pipewire.log" 2>&1 &
-pw=$!
-pids+=("$pw")
-for _ in {1..100}; do
-    [[ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]] || break
-    kill -0 "$pw" 2>/dev/null || die "private PipeWire server exited"
-    sleep .05
-done
-[[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] || die "private PipeWire server did not become ready"
-wireplumber 8>&- >"$work/wireplumber.log" 2>&1 &
-wp=$!
-pids+=("$wp")
-if ((pattern)); then
-    source_args=(videotestsrc is-live=true pattern=smpte)
+if ((direct_xvfb)); then
+    printf 'Capture: direct Xvfb (no PipeWire relay)\n'
+    host_args=(serve-xvfb "$state" "$ip" "$http" "$https" "$display")
 else
-    export GST_XINITTHREADS=1
-    source_args=(ximagesrc "display-name=$display" show-pointer=false use-damage=false '!' videoconvert)
+    mkdir -m 700 -- "$work"/{runtime,config,cache,pw-state}
+    export XDG_RUNTIME_DIR="$work/runtime" XDG_CONFIG_HOME="$work/config"
+    export XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/pw-state"
+    unset PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR PIPEWIRE_CONFIG_DIR
+    pipewire 8>&- >"$work/pipewire.log" 2>&1 &
+    pw=$!
+    pids+=("$pw")
+    for _ in {1..100}; do
+        [[ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]] || break
+        kill -0 "$pw" 2>/dev/null || die "private PipeWire server exited"
+        sleep .05
+    done
+    [[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] || die "private PipeWire server did not become ready"
+    wireplumber 8>&- >"$work/wireplumber.log" 2>&1 &
+    wp=$!
+    pids+=("$wp")
+    if ((pattern)); then
+        source_args=(videotestsrc is-live=true pattern=smpte)
+    else
+        export GST_XINITTHREADS=1
+        source_args=(ximagesrc "display-name=$display" show-pointer=false use-damage=false '!' videoconvert)
+    fi
+    gst-launch-1.0 -q "${source_args[@]}" '!' \
+        "video/x-raw,format=BGRA,width=$width,height=$height,framerate=$fps/1" '!' \
+        pipewiresink mode=provide 'stream-properties=props,node.name=aphelion-headless,media.class=Video/Source' \
+        8>&- >"$work/source.log" 2>&1 &
+    source=$!
+    pids+=("$source")
+    node=
+    for _ in {1..100}; do
+        kill -0 "$source" 2>/dev/null || die "private video source exited"
+        node="$(timeout 1 pw-dump 2>/dev/null | jq -er 'map(select(.type=="PipeWire:Interface:Node" and .info.props["node.name"]=="aphelion-headless")) | if length==1 then .[0].id else empty end' || true)"
+        [[ "$node" =~ ^[1-9][0-9]*$ ]] && break
+        sleep .05
+    done
+    [[ "$node" =~ ^[1-9][0-9]*$ ]] || die "did not find the private virtual-screen video source"
+    host_args=(serve "$state" "$ip" "$http" "$https" "$node")
 fi
-gst-launch-1.0 -q "${source_args[@]}" '!' \
-    "video/x-raw,format=BGRA,width=$width,height=$height,framerate=$fps/1" '!' \
-    pipewiresink mode=provide 'stream-properties=props,node.name=aphelion-headless,media.class=Video/Source' \
-    8>&- >"$work/source.log" 2>&1 &
-source=$!
-pids+=("$source")
-node=
-for _ in {1..100}; do
-    kill -0 "$source" 2>/dev/null || die "private video source exited"
-    node="$(timeout 1 pw-dump 2>/dev/null | jq -er 'map(select(.type=="PipeWire:Interface:Node" and .info.props["node.name"]=="aphelion-headless")) | if length==1 then .[0].id else empty end' || true)"
-    [[ "$node" =~ ^[1-9][0-9]*$ ]] && break
-    sleep .05
-done
-[[ "$node" =~ ^[1-9][0-9]*$ ]] || die "did not find the private virtual-screen video source"
 
 if ((pattern)); then
     printf 'Test color bars (%s at %s FPS). No desktop is captured.\n' "$size" "$fps"
 else
-    printf 'Virtual screen %s (%s at %s FPS). Only the private display will be shared.\n' "$display" "$size" "$fps"
+    if ((direct_xvfb)); then
+        printf 'Virtual screen %s (%s); output follows the client profile.\n' "$display" "$size"
+    else
+        printf 'Virtual screen %s (%s at %s FPS). Only the private display will be shared.\n' "$display" "$size" "$fps"
+    fi
 fi
 if ((tailnet)); then printf 'Add PC in Moonlight: %s:%s\n' "$ip" "$http"; fi
 if ((phrase_pair)); then
@@ -228,7 +245,7 @@ if ((phrase_pair)); then
 fi
 printf 'Legacy PIN: approve ID PIN when the host prints PAIR ID. To exit: stop\n'
 exec 9<&0
-"$host" serve "$state" "$ip" "$http" "$https" "$node" "${encoder[@]}" "${pair_flags[@]}" <&9 8>&- 9<&- &
+"$host" "${host_args[@]}" "${encoder[@]}" "${pair_flags[@]}" <&9 8>&- 9<&- &
 host_pid=$!
 exec 9<&-
 pids=("$host_pid" "${pids[@]}")

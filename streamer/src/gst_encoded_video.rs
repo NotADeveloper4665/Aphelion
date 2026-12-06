@@ -1,8 +1,10 @@
-//! Single-process encoded video path for an explicitly supplied PipeWire node.
+//! Single-process encoded video path for a private source.
 //! Only compressed H.264 crosses stdout. CPU memory can still be used inside
 //! the graph; this is not a DMA-BUF or zero-copy implementation.
 use std::{
+    env, fs,
     io::{self, Read},
+    path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread::{self, JoinHandle},
@@ -11,8 +13,48 @@ use std::{
 
 use crate::encoder::{AnnexBAccessUnitParser, EncodedAccessUnit, EncoderConfig};
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 const FRAME_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub enum GstInput {
+    PipeWire(u32),
+    Xvfb(String),
+}
+
+impl GstInput {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        match self {
+            Self::PipeWire(0) => Err(io::Error::new(io::ErrorKind::InvalidInput, "PipeWire node must be nonzero")),
+            Self::PipeWire(_) => Ok(()),
+            Self::Xvfb(display) => {
+                let number = display.strip_prefix(':').and_then(|n| n.parse::<u16>().ok())
+                    .filter(|n| (10..=9999).contains(n) && format!(":{n}") == *display);
+                if number.is_none() || env::var("DISPLAY").as_deref().ok() != Some(display.as_str()) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "direct capture needs the private Xvfb DISPLAY from the headless launcher"));
+                }
+                let auth = env::var_os("XAUTHORITY").ok_or_else(|| io::Error::other("private Xvfb authorization is missing"))?;
+                let auth = Path::new(&auth);
+                let parent = auth.parent().filter(|_| auth.is_absolute() && auth.file_name().is_some_and(|n| n == "Xauthority"))
+                    .ok_or_else(|| io::Error::other("expected the headless launcher's private Xauthority file"))?;
+                let file = fs::symlink_metadata(auth)?;
+                let directory = fs::symlink_metadata(parent)?;
+                if !file.is_file() || !directory.is_dir() {
+                    return Err(io::Error::other("Xvfb authorization is not a regular file in a private directory"));
+                }
+                #[cfg(unix)]
+                if file.permissions().mode() & 0o077 != 0 || directory.permissions().mode() & 0o077 != 0 {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Xvfb authorization must not be shared"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum GstEncoder { Nvenc, X264 }
@@ -22,9 +64,15 @@ impl GstEncoder {
         match self { Self::Nvenc => "nvh264enc", Self::X264 => "x264enc" }
     }
 
-    pub fn validate_plugins(self) -> io::Result<()> {
+    pub fn validate_plugins(self, input: &GstInput) -> io::Result<()> {
+        input.validate()?;
         // The graph itself confirms usable encoder hardware at stream preflight.
-        for plugin in ["pipewiresrc", "videoconvert", self.plugin(), "h264parse"] {
+        let common = ["videoconvert", self.plugin(), "h264parse"];
+        let required: &[&str] = match input {
+            GstInput::PipeWire(_) => &["pipewiresrc"],
+            GstInput::Xvfb(_) => &["ximagesrc", "videoscale", "videorate"],
+        };
+        for plugin in common.into_iter().chain(required.iter().copied()) {
             let status = Command::new("gst-inspect-1.0").arg(plugin)
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
                 .map_err(|e| io::Error::other(format!("cannot run gst-inspect-1.0: {e}")))?;
@@ -36,18 +84,31 @@ impl GstEncoder {
     }
 }
 
-fn pipeline(node: u32, profile: EncoderConfig, encoder: GstEncoder) -> Vec<String> {
-    let mut args = vec![
-        "-q".into(), "pipewiresrc".into(), format!("path={node}"),
-        "do-timestamp=true".into(), "!".into(), "queue".into(),
-        "max-size-buffers=2".into(), "max-size-bytes=0".into(),
-        "max-size-time=0".into(), "leaky=downstream".into(), "!".into(),
-        format!("video/x-raw,format=BGRA,width={},height={},framerate={}/1",
-            profile.width, profile.height, profile.frames_per_second),
-        "!".into(), "videoconvert".into(), "!".into(), "video/x-raw,format=NV12".into(),
-        "!".into(), encoder.plugin().into(), format!("bitrate={}", profile.bitrate_kbps),
-        "aud=true".into(), "bframes=0".into(),
-    ];
+fn pipeline(source: &GstInput, profile: EncoderConfig, encoder: GstEncoder) -> Vec<String> {
+    let mut args = vec!["-q".into()];
+    match source {
+        GstInput::PipeWire(node) => args.extend(["pipewiresrc".into(), format!("path={node}"), "do-timestamp=true".into()]),
+        GstInput::Xvfb(display) => args.extend(["ximagesrc".into(), format!("display-name={display}"),
+            "use-damage=false".into(), "show-pointer=false".into(), "do-timestamp=true".into()]),
+    }
+    args.extend(["!", "queue", "max-size-buffers=2", "max-size-bytes=0",
+        "max-size-time=0", "leaky=downstream", "!"].into_iter().map(str::to_owned));
+    match source {
+        GstInput::PipeWire(_) => {
+            args.push(format!("video/x-raw,format=BGRA,width={},height={},framerate={}/1",
+                profile.width, profile.height, profile.frames_per_second));
+            args.extend(["!", "videoconvert", "!", "video/x-raw,format=NV12"].into_iter().map(str::to_owned));
+        }
+        GstInput::Xvfb(_) => {
+            // The virtual canvas is fixed; negotiate the client profile locally
+            // rather than relaying through a separate fixed-format PipeWire node.
+            args.extend(["videoconvert", "!", "videoscale", "!", "videorate", "!"].into_iter().map(str::to_owned));
+            args.push(format!("video/x-raw,format=NV12,width={},height={},framerate={}/1",
+                profile.width, profile.height, profile.frames_per_second));
+        }
+    }
+    args.extend(["!".into(), encoder.plugin().into(), format!("bitrate={}", profile.bitrate_kbps),
+        "aud=true".into(), "bframes=0".into()]);
     match encoder {
         GstEncoder::Nvenc => {
             args.push(format!("gop-size={}", profile.frames_per_second));
@@ -71,12 +132,12 @@ pub(crate) struct GstEncodedVideo {
 }
 
 impl GstEncodedVideo {
-    pub(crate) fn spawn(node: u32, profile: EncoderConfig, encoder: GstEncoder) -> io::Result<Self> {
-        if node == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "PipeWire node must be nonzero"));
-        }
+    pub(crate) fn spawn(input: &GstInput, profile: EncoderConfig, encoder: GstEncoder) -> io::Result<Self> {
+        input.validate()?;
         profile.validate().map_err(io::Error::other)?;
-        let child = Command::new("gst-launch-1.0").args(pipeline(node, profile, encoder))
+        let mut command = Command::new("gst-launch-1.0");
+        if matches!(input, GstInput::Xvfb(_)) { command.env("GST_XINITTHREADS", "1"); }
+        let child = command.args(pipeline(input, profile, encoder))
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
             .map_err(|e| io::Error::other(format!("cannot start GStreamer capture and encode: {e}")))?;
         let mut source = Self { child, output: None, reader: None };
@@ -144,13 +205,23 @@ mod tests {
     fn pipeline_uses_the_selected_encoder_and_exports_only_h264() {
         let p = EncoderConfig { width: 1280, height: 720, frames_per_second: 60, bitrate_kbps: 8000 };
         for encoder in [GstEncoder::Nvenc, GstEncoder::X264] {
-            let args = pipeline(42, p, encoder);
+            let args = pipeline(&GstInput::PipeWire(42), p, encoder);
             assert_eq!(args[2], "path=42");
             assert!(args.iter().any(|a| a == encoder.plugin()));
             assert!(!args.iter().any(|a| a == "ffmpeg"));
             assert_eq!(&args[args.len()-4..], &["!", "fdsink", "fd=1", "sync=false"]);
             assert!(args[args.len()-5].starts_with("video/x-h264"));
         }
+    }
+
+    #[test]
+    fn xvfb_feeds_encoder_directly_at_the_client_profile() {
+        let p = EncoderConfig { width: 1280, height: 720, frames_per_second: 60, bitrate_kbps: 8000 };
+        let args = pipeline(&GstInput::Xvfb(":83".into()), p, GstEncoder::Nvenc);
+        assert_eq!(&args[..3], &["-q", "ximagesrc", "display-name=:83"]);
+        assert!(args.iter().any(|arg| arg == "video/x-raw,format=NV12,width=1280,height=720,framerate=60/1"));
+        assert!(!args.iter().any(|arg| arg.contains("pipewire") || arg == "ffmpeg"));
+        assert_eq!(&args[args.len()-4..], &["!", "fdsink", "fd=1", "sync=false"]);
     }
 
     #[test]

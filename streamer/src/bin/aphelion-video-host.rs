@@ -33,7 +33,7 @@ mod linux {
     };
     use aphelion_streamer::{
         encoder::H264Backend,
-        gst_encoded_video::GstEncoder,
+        gst_encoded_video::{GstEncoder, GstInput},
         moonlight_bootstrap::MoonlightBootstrapService,
         moonlight_discovery::{AppId, DiscoveryApp, MoonlightDiscovery},
         moonlight_launch_broker::{MoonlightLaunchBroker, StockAudioSession},
@@ -55,6 +55,7 @@ mod linux {
         "aphelion-video-host pair-phrase STATE_DIR\n",
         "aphelion-video-host probe-dmabuf-nvenc\n",
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=software|nvenc|gst-nvenc|gst-x264] [--phrase-pair]\n",
+        "aphelion-video-host serve-xvfb STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT X11_DISPLAY --encoder=gst-nvenc|gst-x264 [--phrase-pair]\n",
         "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc] [--phrase-pair]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
         "Discovery is off unless --mdns-interface=IFNAME selects the private IPv4 LAN for the bound listeners.\n",
@@ -65,7 +66,7 @@ mod linux {
     pub fn run() -> Result<(), ErrorBox> {
         let mut args: Vec<_> = std::env::args().skip(1).collect();
         let count = args.iter().filter(|arg| arg.as_str() == "--phrase-pair").count();
-        if count > 1 || (count == 1 && !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal"))) {
+        if count > 1 || (count == 1 && !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb" | "serve-portal"))) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "--phrase-pair is only valid once when serving").into());
         }
         let phrase_pairing = count == 1;
@@ -78,11 +79,11 @@ mod linux {
             ["gst-x264"] => (H264Backend::Software, Some(GstEncoder::X264)),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose one encoder: software, nvenc, gst-nvenc, or gst-x264").into()),
         };
-        if gst_encoder.is_some() && args.first().map(String::as_str) != Some("serve") {
+        if gst_encoder.is_some() && !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb")) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the encoded GStreamer path requires an explicitly provided headless node").into());
         }
         if !requested.is_empty() {
-            if !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal")) {
+            if !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb" | "serve-portal")) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--encoder is only valid for serving").into());
             }
             args.retain(|arg| !arg.starts_with("--encoder="));
@@ -129,18 +130,27 @@ mod linux {
                     if !tail.is_empty() {
                         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the encoded GStreamer path is not enabled for a portal source").into());
                     }
-                    encoder.validate_plugins()?;
+                    encoder.validate_plugins(&GstInput::PipeWire(node.parse()?))?;
                 } else { check_encoder(video_encoder)?; }
                 let remote = tail.first().map(|fd| inherited_portal_remote(fd)).transpose()?;
                 let node = node.parse()?;
                 serve(state.as_ref(), ip, http.parse()?, https.parse()?, stop_flag()?, audio, video_encoder, phrase_pairing, discovery,
                     move |broker, desktop| match (gst_encoder, remote) {
-                        (Some(encoder), None) => broker.with_headless_pipewire_encoder(desktop, node, encoder),
+                        (Some(encoder), None) => broker.with_headless_encoder(desktop, GstInput::PipeWire(node), encoder),
                         (None, Some(remote)) => broker.with_portal_pipewire_remote(desktop, node, remote),
                         (None, None) => broker.with_authorized_pipewire(desktop, node),
                         (Some(_), Some(_)) => Err(io::Error::new(io::ErrorKind::InvalidInput, "one capture route is required")),
                     },
                 )
+            }
+            [cmd, state, ip, http, https, display] if cmd == "serve-xvfb" => {
+                let encoder = gst_encoder.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
+                    "direct Xvfb requires --encoder=gst-nvenc or --encoder=gst-x264"))?;
+                let source = GstInput::Xvfb(display.clone());
+                encoder.validate_plugins(&source)?;
+                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, stop_flag()?,
+                    None, video_encoder, phrase_pairing, None,
+                    move |broker, desktop| broker.with_headless_encoder(desktop, source, encoder))
             }
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
                 let ip = ip.parse()?;

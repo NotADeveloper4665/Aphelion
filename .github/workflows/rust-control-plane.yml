@@ -87,7 +87,7 @@ jobs:
       - name: Verify the SSH-startable headless Aphelion host
         run: |
           set -euo pipefail
-          for mode in pattern virtual pattern-720p-remote gst-encoded-720p; do
+          for mode in pattern virtual pattern-720p-remote gst-encoded-720p gst-encoded-xvfb; do
             timeout --kill-after=5s 75s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" "$mode"
           done
       - name: Install isolated mDNS test dependencies

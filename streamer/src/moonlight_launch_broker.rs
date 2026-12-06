@@ -26,7 +26,7 @@ use crate::{
     moonlight_pairing::PairedClient,
     moonlight_rtsp_crypto::MoonlightRtspCipher,
     moonlight_sdp::MoonlightStreamProfile,
-    gst_encoded_video::GstEncoder,
+    gst_encoded_video::{GstEncoder, GstInput},
     pipeline::{EncodedStockVideo, PipelineError, PipelineHealth, PipelineStep, PreparedEncodedStockVideo, PreparedStockVideo, SoftwareVideoPipeline},
     moonlight_session::{MediaTrack, MoonlightMediaPorts, MoonlightRtspSession, SessionEvent, SessionState},
     moonlight_video::ReservedUdpPortPair,
@@ -44,7 +44,7 @@ pub struct MoonlightLaunchBroker {
     local_ip: IpAddr,
     state: Mutex<BrokerState>,
     video_source: Option<VideoFactory>,
-    headless_encoder: Option<(AppId, u32, GstEncoder)>,
+    headless_encoder: Option<(AppId, GstInput, GstEncoder)>,
     video_encoder: H264Backend,
     audio_source: Option<AudioFactory>,
     input: Option<InputDispatcher>,
@@ -363,24 +363,25 @@ impl MoonlightLaunchBroker {
         Ok(self)
     }
 
-    /// Opt into encoded frames from one explicitly authorized headless node.
+    /// Opt into encoded frames from one explicitly authorized headless source.
     /// This does not replace or relax the consent-bound desktop capture path.
-    pub fn with_headless_pipewire_encoder(
-        mut self, app: AppId, node: u32, encoder: GstEncoder,
+    pub fn with_headless_encoder(
+        mut self, app: AppId, input: GstInput, encoder: GstEncoder,
     ) -> io::Result<Self> {
-        if node == 0 || self.video_source.is_some() || self.headless_encoder.is_some() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "select one nonzero headless video source"));
+        input.validate()?;
+        if self.video_source.is_some() || self.headless_encoder.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "select one headless video source"));
         }
-        self.headless_encoder = Some((app, node, encoder));
+        self.headless_encoder = Some((app, input, encoder));
         Ok(self)
     }
 
     fn prepare_stock_video(&self, app: AppId, profile: &MoonlightStreamProfile) -> Result<PreparedVideoLane, RuntimeError> {
-        if let Some((allowed, node, encoder)) = self.headless_encoder {
-            if app != allowed {
+        if let Some((allowed, input, encoder)) = &self.headless_encoder {
+            if app != *allowed {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "app has no authorized headless source").into());
             }
-            return PreparedEncodedStockVideo::prepare(node, profile, encoder).map(PreparedVideoLane::Encoded);
+            return PreparedEncodedStockVideo::prepare(input, profile, *encoder).map(PreparedVideoLane::Encoded);
         }
         let factory = self.video_source.as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no video source configured"))?;

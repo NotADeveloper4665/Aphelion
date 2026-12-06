@@ -80,16 +80,26 @@ regular desktop on errors. Use `--help` for the local test and custom port optio
 bash scripts/aphelion-headless.sh --tailscale --phrase-pair --gst-nvenc --test-pattern
 ```
 
-With `--gst-nvenc`, one GStreamer graph pulls frames from the existing private
-PipeWire source, converts them to NV12, and encodes using `nvh264enc`. Only H.264
-access units flow from that process to the Rust packetizer; there is no raw-frame
-pipe into FFmpeg. The encoder must initialize and produce a valid initial IDR, or
+With `--gst-nvenc`, one GStreamer graph converts frames to NV12 and encodes
+using `nvh264enc`. The test pattern uses the existing private PipeWire source.
+Without `--test-pattern`, GStreamer captures the authenticated private Xvfb
+display directly: no PipeWire relay is started for that route. It scales and
+paces the virtual canvas to the client's negotiated resolution and frame rate.
+Only H.264 access units flow to the Rust packetizer; there is no raw-frame pipe
+into FFmpeg. The encoder must initialize and produce a valid initial IDR, or
 the selected path fails explicitly. Use `--gst-x264` for the same architecture
 with GStreamer's x264 encoder. The script does not install missing plug-ins.
 Remove the flag to return to the unchanged FFmpeg path.
 
-This deliberately does not claim zero-copy: the headless graph accepts BGRA from
-the existing source and may use CPU memory and an upload to NVENC. It does not
+This deliberately does not claim zero-copy: the headless graph still accepts
+CPU-visible frames and NVENC can require an upload. For example, to stream a
+Konsole window from a private display (where Konsole is already installed):
+
+```sh
+bash scripts/aphelion-headless.sh --tailscale --phrase-pair --gst-nvenc -- \
+  env QT_QPA_PLATFORM=xcb konsole --separate
+```
+ It does not
 change the consent-bound KDE/Wayland backend or the Moonlight handshake.
 Encoded-arrival times are not GPU-capture timestamps, so the new path does not
 report capture-to-send latency. It uses a one-second GOP instead of restarting

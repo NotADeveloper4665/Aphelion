@@ -15,7 +15,7 @@ use crate::{
     moonlight_session::{MediaPortPair, MediaTrack, MoonlightRtspSession},
     moonlight_launch::NegotiatedMoonlightCiphers,
     encoder::EncoderConfig,
-    gst_encoded_video::{GstEncodedVideo, GstEncoder},
+    gst_encoded_video::{GstEncodedVideo, GstEncoder, GstInput},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +133,7 @@ pub(crate) struct PreparedEncodedStockVideo {
 }
 
 impl PreparedEncodedStockVideo {
-    pub(crate) fn prepare(node: u32, profile: &MoonlightStreamProfile, backend: GstEncoder)
+    pub(crate) fn prepare(input: &GstInput, profile: &MoonlightStreamProfile, backend: GstEncoder)
         -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
     {
         if profile.codec != VideoCodec::H264 || profile.video_encryption_enabled() {
@@ -141,7 +141,7 @@ impl PreparedEncodedStockVideo {
         }
         let config = MoonlightVideoConfig { fec_percentage: 20, ..MoonlightVideoConfig::default() }
             .apply_session_profile(profile, true)?;
-        let mut source = GstEncodedVideo::spawn(node, EncoderConfig {
+        let mut source = GstEncodedVideo::spawn(input, EncoderConfig {
             width: profile.width, height: profile.height, frames_per_second: profile.frames_per_second,
             bitrate_kbps: profile.bitrate_kbps,
         }, backend).map_err(PipelineError::EncodedSource)?;
