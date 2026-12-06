@@ -324,3 +324,4 @@ pub mod moonlight_bootstrap;
 pub mod moonlight_discovery;
 pub mod moonlight_launch_broker;
 mod moonlight_control;
+mod moonlight_control_v2;

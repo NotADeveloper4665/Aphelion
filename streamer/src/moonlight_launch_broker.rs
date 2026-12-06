@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 use crate::{
     http::HttpRequest,
     moonlight_control::{ControlEndpoint, EndpointEvent},
+    moonlight_control_v2::ControlReceiver,
     moonlight_discovery::{AppId, MoonlightDiscovery},
     moonlight_launch::MoonlightLaunchCrypto,
     moonlight_pairing::PairedClient,
@@ -68,10 +69,10 @@ struct LaunchMedia {
 }
 
 impl LaunchMedia {
-    fn bind(ip: IpAddr) -> io::Result<Self> {
+    fn bind(ip: IpAddr, receiver: ControlReceiver) -> io::Result<Self> {
         let video = ReservedUdpPortPair::bind(ip)?;
         let audio = ReservedUdpPortPair::bind(ip)?;
-        let control = ControlEndpoint::from_reserved(ReservedUdpPortPair::bind(ip)?)?;
+        let control = ControlEndpoint::from_reserved(ReservedUdpPortPair::bind(ip)?, receiver)?;
         video.rtp_socket().set_nonblocking(true)?;
         audio.rtp_socket().set_nonblocking(true)?;
         let mut ping_token = [0; 16];
@@ -123,6 +124,7 @@ pub struct MediaPeer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlPeerState {
     Connected,
+    StartupAuthenticated,
     Disconnected,
 }
 
@@ -179,6 +181,7 @@ impl MoonlightLaunchBroker {
             return launch_failure(HttpStatus::BadRequest, 400);
         };
         let key_hash = crypto.fingerprint();
+        let control_receiver = crypto.control_receiver();
         let Ok(Some(cipher)) = crypto.establish(true, false).map(|ciphers| ciphers.rtsp) else {
             return launch_failure(HttpStatus::InternalServerError, 500);
         };
@@ -207,7 +210,7 @@ impl MoonlightLaunchBroker {
             return launch_failure(HttpStatus::ServiceUnavailable, 503);
         };
 
-        let Ok(media) = LaunchMedia::bind(self.local_ip) else {
+        let Ok(media) = LaunchMedia::bind(self.local_ip, control_receiver) else {
             return launch_failure(HttpStatus::ServiceUnavailable, 503);
         };
         let ping_token = String::from_utf8(media.ping_token.to_vec()).expect("alphanumeric ping token");
@@ -306,7 +309,7 @@ impl MoonlightLaunchBroker {
                 Err(TryLockError::Poisoned(_)) => return Err(lock_error()),
             };
             if launch.expires <= Instant::now() || launch.session.state() == SessionState::Closed
-                || !launch.session.stock_track_is_configured(MediaTrack::Control)
+                || !launch.session.stock_control_v2_ready()
             {
                 continue;
             }
@@ -314,6 +317,7 @@ impl MoonlightLaunchBroker {
             let event = launch.media.control.poll(expected).map_err(RtspConnectionError::Io)?;
             let (address, state) = match event {
                 Some(EndpointEvent::Admitted(address)) => (address, ControlPeerState::Connected),
+                Some(EndpointEvent::StartupAuthenticated(address)) => (address, ControlPeerState::StartupAuthenticated),
                 Some(EndpointEvent::Disconnected(address)) => (address, ControlPeerState::Disconnected),
                 Some(EndpointEvent::Rejected) | None => continue,
             };
@@ -356,6 +360,7 @@ mod tests {
     };
 
     use crate::{
+        moonlight_control_v2::tests::stock_control_record,
         moonlight_discovery::DiscoveryApp,
         moonlight_pairing_store::MoonlightPairingStore,
         rtsp_connection::tests::{client_encrypted_record, decrypt_host_record},
@@ -456,6 +461,8 @@ mod tests {
         let describe = transact(2, "DESCRIBE", "*", "", "").0;
         assert!(describe.starts_with("RTSP/1.0 200 OK"));
         assert!(describe.contains("a=rtpmap:96 H264/90000"));
+        assert!(describe.contains("a=x-ss-general.encryptionSupported:1"));
+        assert!(describe.contains("a=x-ss-general.encryptionRequested:1"));
         assert!(!describe.contains("m=audio"));
 
         let transport = "Transport: unicast;X-GS-ClientPort=50000-50001\r\n";
@@ -473,25 +480,6 @@ mod tests {
         let control_port = port(&control);
         let connect_data = header(&control, "X-SS-Connect-Data: ").parse::<u32>().unwrap();
         assert_ne!(connect_data, 0);
-        let control_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let control_source = control_socket.local_addr().unwrap();
-        let mut control_client = rusty_enet::Host::new(control_socket, rusty_enet::HostSettings {
-            peer_limit: 1, channel_limit: 0x30, ..rusty_enet::HostSettings::default()
-        }).unwrap();
-        control_client.connect(SocketAddr::new(address.ip(), control_port), 0x30, connect_data).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let control_peers = loop {
-            let _ = control_client.service().unwrap();
-            let peers = broker.poll_control_peers().unwrap();
-            if !peers.is_empty() { break peers; }
-            assert!(Instant::now() < deadline, "ENet did not associate with the paired launch");
-            thread::sleep(Duration::from_millis(1));
-        };
-        assert_eq!(control_peers.len(), 1);
-        assert_eq!(control_peers[0].client_id, "verified-phone");
-        assert_eq!(control_peers[0].app_id, app_id);
-        assert_eq!(control_peers[0].address, control_source);
-        assert_eq!(control_peers[0].state, ControlPeerState::Connected);
         assert!(audio_port != video_port && audio_port != control_port && video_port != control_port);
         for p in [audio_port, video_port, control_port] {
             assert!(std::net::UdpSocket::bind((address.ip(), p)).is_err());
@@ -517,12 +505,63 @@ mod tests {
         let sdp = "v=0\r\na=x-nv-video[0].clientViewportWd:1920\r\na=x-nv-video[0].clientViewportHt:1080\r\na=x-nv-video[0].maxFPS:60\r\na=x-nv-video[0].packetSize:1200\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:30000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\n";
         let session_header = format!("Session: {session}\r\n");
         let announce_headers = format!("{session_header}Content-Type: application/sdp\r\n");
-        let (announce, event) = transact(6, "ANNOUNCE", "*", &announce_headers, sdp);
+        let (legacy, event) = transact(6, "ANNOUNCE", "*", &announce_headers, sdp);
+        assert!(legacy.starts_with("RTSP/1.0 415 Unsupported Media Profile"));
+        assert_eq!(event, None);
+        let modern_sdp = format!("{sdp}a=x-ss-general.encryptionEnabled:1\r\n");
+        let (announce, event) = transact(7, "ANNOUNCE", "*", &announce_headers, &modern_sdp);
         assert!(announce.starts_with("RTSP/1.0 200 OK"));
         assert_eq!(event, Some(SessionEvent::Announced));
-        let (play, event) = transact(7, "PLAY", "/", &session_header, "");
+        let (play, event) = transact(8, "PLAY", "/", &session_header, "");
         assert!(play.starts_with("RTSP/1.0 503 Media Pipeline Unavailable"));
         assert_eq!(event, None);
+
+        let control_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let control_source = control_socket.local_addr().unwrap();
+        let mut control_client = rusty_enet::Host::new(control_socket, rusty_enet::HostSettings {
+            peer_limit: 1, channel_limit: 0x30, ..rusty_enet::HostSettings::default()
+        }).unwrap();
+        control_client.connect(SocketAddr::new(address.ip(), control_port), 0x30, connect_data).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let control_peers = loop {
+            let _ = control_client.service().unwrap();
+            let peers = broker.poll_control_peers().unwrap();
+            if !peers.is_empty() { break peers; }
+            assert!(Instant::now() < deadline, "ENet did not associate with the paired launch");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(control_peers.len(), 1);
+        assert_eq!(control_peers[0].client_id, "verified-phone");
+        assert_eq!(control_peers[0].app_id, app_id);
+        assert_eq!(control_peers[0].address, control_source);
+        assert_eq!(control_peers[0].state, ControlPeerState::Connected);
+
+        let mut forged = stock_control_record(&KEY, u32::MAX, 0x0302, &[0, 0]);
+        forged[8] ^= 1;
+        let peer = control_client.connected_peers_mut().next().unwrap();
+        peer.send(0, &rusty_enet::Packet::reliable(stock_control_record(&KEY, 0, 0x0307, &[0]))).unwrap();
+        peer.send(0, &rusty_enet::Packet::reliable(forged)).unwrap();
+        let discard_until = Instant::now() + Duration::from_millis(30);
+        while Instant::now() < discard_until {
+            let _ = control_client.service().unwrap();
+            assert!(broker.poll_control_peers().unwrap().is_empty());
+            thread::sleep(Duration::from_millis(1));
+        }
+        let peer = control_client.connected_peers_mut().next().unwrap();
+        peer.send(0, &rusty_enet::Packet::reliable(stock_control_record(&KEY, 1, 0x0302, &[0, 0]))).unwrap();
+        peer.send(1, &rusty_enet::Packet::reliable(stock_control_record(&KEY, 2, 0x0206, &[1]))).unwrap();
+        peer.send(0, &rusty_enet::Packet::reliable(stock_control_record(&KEY, 3, 0x0307, &[0]))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let startup = loop {
+            let _ = control_client.service().unwrap();
+            let peers = broker.poll_control_peers().unwrap();
+            if !peers.is_empty() { break peers; }
+            assert!(Instant::now() < deadline, "encrypted startup did not reach authenticated state");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(startup.len(), 1);
+        assert_eq!(startup[0].state, ControlPeerState::StartupAuthenticated);
+        assert_eq!(startup[0].client_id, "verified-phone");
 
         drop(slot);
         broker.state.lock().unwrap().launches[0].expires = Instant::now();

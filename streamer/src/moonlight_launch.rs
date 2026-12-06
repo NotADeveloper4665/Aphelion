@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     crypto::{CryptoError, MoonlightVideoCipher},
+    moonlight_control_v2::ControlReceiver,
     moonlight_rtsp_crypto::{MoonlightRtspCipher, RtspCryptoError},
     moonlight_sdp::MoonlightStreamProfile,
 };
@@ -51,6 +52,10 @@ impl MoonlightLaunchCrypto {
 
     pub(crate) fn fingerprint(&self) -> [u8; 32] {
         Sha256::digest(self.key.as_ref()).into()
+    }
+
+    pub(crate) fn control_receiver(&self) -> ControlReceiver {
+        ControlReceiver::new(&self.key)
     }
 
     /// Create only the ciphers enabled by launch negotiation, each scoped to this key.

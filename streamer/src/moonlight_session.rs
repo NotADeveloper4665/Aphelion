@@ -7,7 +7,7 @@
 
 use std::{collections::VecDeque, net::{IpAddr, SocketAddr}, num::NonZeroU32};
 
-use crate::moonlight_sdp::{parse_moonlight_sdp, MoonlightStreamProfile, VideoCodec};
+use crate::moonlight_sdp::{parse_moonlight_sdp, MoonlightStreamProfile, VideoCodec, SS_ENC_CONTROL_V2};
 use crate::rtsp::RtspRequest;
 
 const RESPONSE_CACHE: usize = 32;
@@ -154,6 +154,11 @@ impl MoonlightRtspSession {
 
     pub(crate) fn stock_track_is_configured(&self, track: MediaTrack) -> bool {
         self.stock.is_some() && self.tracks & track.bit() != 0
+    }
+
+    pub(crate) fn stock_control_v2_ready(&self) -> bool {
+        self.stock_track_is_configured(MediaTrack::Control)
+            && self.stream_profile.as_ref().is_some_and(|profile| profile.encryption_flags == SS_ENC_CONTROL_V2)
     }
 
     pub fn state(&self) -> SessionState { self.state }
@@ -310,7 +315,7 @@ impl MoonlightRtspSession {
                 // No audio, input, surround, or optional encryption capabilities are
                 // advertised before the managed media path actually provides them.
                 output.response.body = format!(
-                    "v=0\r\ns=Aphelion\r\nt=0 0\r\nm=video {} RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:streamid=video/0/0\r\n",
+                    "v=0\r\ns=Aphelion\r\nt=0 0\r\na=x-ss-general.encryptionSupported:{SS_ENC_CONTROL_V2}\r\na=x-ss-general.encryptionRequested:{SS_ENC_CONTROL_V2}\r\nm=video {} RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:streamid=video/0/0\r\n",
                     ports.video.rtp(),
                 ).into_bytes();
             }
@@ -355,7 +360,7 @@ impl MoonlightRtspSession {
                 let Ok(profile) = parse_moonlight_sdp(&request.body) else {
                     return result(seq, 400, "Invalid SDP", SessionEvent::None, false);
                 };
-                if profile.codec != VideoCodec::H264 || profile.encryption_flags != 0 {
+                if profile.codec != VideoCodec::H264 || profile.encryption_flags != SS_ENC_CONTROL_V2 {
                     return result(seq, 415, "Unsupported Media Profile", SessionEvent::None, false);
                 }
                 self.stream_profile = Some(profile);
