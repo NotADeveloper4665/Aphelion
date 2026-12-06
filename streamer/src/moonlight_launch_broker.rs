@@ -17,6 +17,7 @@ use crate::{
     capture::{CaptureConfig, FrameSource, PipeWireCapture},
     desktop_input::{ApprovedDesktopInput, InputDispatcher},
     http::HttpRequest,
+    encoder::H264Backend,
     moonlight_audio::{StereoProfile, StockAudioEncoder, StockAudioSender},
     moonlight_control::{ControlEndpoint, EndpointEvent},
     moonlight_control_v2::ControlReceiver,
@@ -41,6 +42,7 @@ pub struct MoonlightLaunchBroker {
     local_ip: IpAddr,
     state: Mutex<BrokerState>,
     video_source: Option<VideoFactory>,
+    video_encoder: H264Backend,
     audio_source: Option<AudioFactory>,
     input: Option<InputDispatcher>,
     stopping: AtomicBool,
@@ -281,11 +283,16 @@ impl MoonlightLaunchBroker {
         if local_ip.is_unspecified() || local_ip.is_multicast() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "RTSP requires a concrete unicast address"));
         }
-        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, audio_source: None, input: None, stopping: AtomicBool::new(false) })
+        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, video_encoder: H264Backend::default(), audio_source: None, input: None, stopping: AtomicBool::new(false) })
     }
 
     /// Opt in for one desktop app and a node already authorized by the local UI.
     /// The caller must drive RTSP/ENet/UDP polls and run ready video on a media thread.
+    pub fn with_video_encoder(mut self, encoder: H264Backend) -> Self {
+        self.video_encoder = encoder;
+        self
+    }
+
     pub fn with_authorized_pipewire(mut self, desktop_app: AppId, node_id: u32) -> io::Result<Self> {
         if node_id == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "authorized PipeWire node ID must be nonzero"));
@@ -507,7 +514,7 @@ impl MoonlightLaunchBroker {
             if matches!(event, Some(SessionEvent::Announced)) {
                 if let Some(factory) = &self.video_source {
                     let profile = launch.session.stream_profile().expect("ANNOUNCE validates profile");
-                    match factory(launch.app_id, profile).and_then(|source| PreparedStockVideo::prepare(source, profile)) {
+                    match factory(launch.app_id, profile).and_then(|source| PreparedStockVideo::prepare(source, profile, self.video_encoder)) {
                         Ok(prepared) => {
                             let audio = self.audio_source.as_ref().map(|factory| {
                                 let profile = launch.session.stock_audio_profile()
@@ -735,21 +742,27 @@ mod tests {
 
     #[test]
     fn paired_launch_negotiates_stock_rtsp_without_claiming_unattached_playback() {
-        exercise_stock_launch(false, None);
+        exercise_stock_launch(false, None, H264Backend::Software);
     }
 
     #[test]
     fn attached_stock_launch_delivers_ffmpeg_h264_from_the_advertised_udp_socket() {
-        exercise_stock_launch(true, None);
+        exercise_stock_launch(true, None, H264Backend::Software);
     }
 
     #[test]
     fn pinned_stock_moonlight_client_receives_actual_h264_and_opus() {
         let Some(binary) = std::env::var_os("APHELION_STOCK_CLIENT") else { return; };
-        exercise_stock_launch(true, Some(std::path::Path::new(&binary)));
+        exercise_stock_launch(true, Some(std::path::Path::new(&binary)), H264Backend::Software);
     }
 
-    fn exercise_stock_launch(attach_video: bool, stock_binary: Option<&std::path::Path>) {
+    #[test]
+    fn unavailable_nvenc_rejects_play_without_software_fallback() {
+        if std::env::var_os("APHELION_EXPECT_NO_NVENC").is_none() { return; }
+        exercise_stock_launch(true, None, H264Backend::Nvenc);
+    }
+
+    fn exercise_stock_launch(attach_video: bool, stock_binary: Option<&std::path::Path>, backend: H264Backend) {
         const SERVER_CERT: &[u8] = include_bytes!("../tests/fixtures/server-cert.der");
         const SERVER_KEY: &[u8] = include_bytes!("../tests/fixtures/server-key.der");
         const CLIENT_CERT: &[u8] = include_bytes!("../tests/fixtures/client-cert.der");
@@ -772,7 +785,7 @@ mod tests {
         let discovery = Arc::new(MoonlightDiscovery::new(17, "Aphelion".into(), vec![
             DiscoveryApp { id: app_id, title: "Desktop".into() },
         ]).unwrap());
-        let mut broker = MoonlightLaunchBroker::new("127.0.0.1".parse().unwrap()).unwrap();
+        let mut broker = MoonlightLaunchBroker::new("127.0.0.1".parse().unwrap()).unwrap().with_video_encoder(backend);
         let (input_tx, input_rx) = std::sync::mpsc::channel();
         if attach_video {
             struct LocalSink(std::sync::mpsc::Sender<(u16, bool)>);
@@ -866,7 +879,12 @@ mod tests {
             assert_eq!(transaction.client_id, "verified-phone");
             assert_eq!(transaction.app_id, app_id);
             assert_eq!(transaction.key_id, u32::MAX - 1);
-            assert!(transaction.video_prepare_error.is_none(), "{:?}", transaction.video_prepare_error);
+            if backend == H264Backend::Nvenc && sequence == 7 {
+                assert!(transaction.video_prepare_error.as_deref().is_some_and(|error| error.contains("FFmpeg")),
+                    "missing actual encoder failure: {:?}", transaction.video_prepare_error);
+            } else {
+                assert!(transaction.video_prepare_error.is_none(), "{:?}", transaction.video_prepare_error);
+            }
             let mut wire = Vec::new();
             client.read_to_end(&mut wire).unwrap();
             assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), sequence);
@@ -915,6 +933,13 @@ mod tests {
         assert!(announce.starts_with("RTSP/1.0 200 OK"));
         assert_eq!(event, Some(SessionEvent::Announced));
         let (play, event) = transact(8, "PLAY", "/", &session_header, "");
+        if backend == H264Backend::Nvenc {
+            assert!(play.starts_with("RTSP/1.0 503 Media Pipeline Unavailable"));
+            assert_eq!(event, None);
+            assert!(broker.take_ready_video().unwrap().is_none());
+            assert!(broker.take_ready_audio().unwrap().is_none());
+            return;
+        }
         if attach_video {
             assert!(play.starts_with("RTSP/1.0 200 OK"));
             assert_eq!(event, Some(SessionEvent::PlaybackStarted));

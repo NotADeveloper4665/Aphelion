@@ -1,12 +1,12 @@
-//! Joins a capture source, software H.264 encoder, Moonlight video packetizer, and UDP
+//! Joins a capture source, H.264 encoder, Moonlight video packetizer, and UDP
 //! sender. The caller must complete client authentication/session negotiation first and
 //! supply the negotiated peer, cipher, and client capabilities.
 
 use std::{net::{IpAddr, SocketAddr}, time::{Duration, Instant}};
 
 use crate::{
-    capture::{CaptureError, CapturedFrame, FrameSource},
-    encoder::{EncodedAccessUnit, EncoderError, FfmpegH264Encoder},
+    capture::{CaptureError, FrameSource},
+    encoder::{EncodedAccessUnit, EncoderError, FfmpegH264Encoder, H264Backend},
     moonlight_video::{
         MoonlightSendError, MoonlightSendStats, MoonlightUdpSender, MoonlightVideoConfig,
         ReservedUdpPortPair,
@@ -23,7 +23,7 @@ pub enum PipelineStep {
     Sent { frame_index: u32, stats: MoonlightSendStats },
 }
 
-/// Measured counters from the software video path. Timestamps currently begin when Rust receives a complete raw frame. These values describe only this
+/// Measured counters from the video path. Timestamps currently begin when Rust receives a complete raw frame. These values describe only this
 /// worker-local pipeline and do not imply end-to-end client latency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PipelineHealth {
@@ -71,14 +71,15 @@ pub(crate) struct PreparedStockVideo<S: FrameSource> {
     source: S,
     encoder: FfmpegH264Encoder,
     config: MoonlightVideoConfig,
-    first_frame: CapturedFrame,
+    initial_idr: EncodedAccessUnit,
+    latest_captured: Instant,
     width: u32,
     height: u32,
 }
 
 impl<S: FrameSource> PreparedStockVideo<S> {
     pub(crate) fn prepare(
-        mut source: S, profile: &MoonlightStreamProfile,
+        mut source: S, profile: &MoonlightStreamProfile, backend: H264Backend,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if profile.codec != VideoCodec::H264 || profile.video_encryption_enabled() {
             return Err(Box::new(PipelineError::SessionNotReady("stock runtime supports unencrypted H.264 video only")));
@@ -88,17 +89,16 @@ impl<S: FrameSource> PreparedStockVideo<S> {
             fec_percentage: 20,
             ..MoonlightVideoConfig::default()
         }.apply_session_profile(profile, true)?;
-        let encoder = FfmpegH264Encoder::spawn(EncoderConfig {
+        let mut encoder = FfmpegH264Encoder::spawn_backend(EncoderConfig {
             width: profile.width, height: profile.height,
             frames_per_second: profile.frames_per_second, bitrate_kbps: profile.bitrate_kbps,
-        })?;
-        let first_frame = source.next_frame().map_err(PipelineError::Capture)?;
-        if first_frame.width != profile.width || first_frame.height != profile.height
-            || first_frame.bgra.len() != profile.width as usize * profile.height as usize * 4
-        {
-            return Err(Box::new(PipelineError::ConfigurationMismatch));
-        }
-        Ok(Self { source, encoder, config: video_config, first_frame, width: profile.width, height: profile.height })
+        }, backend)?;
+        let first = source.next_frame().map_err(PipelineError::Capture)?;
+        let second = source.next_frame().map_err(PipelineError::Capture)?;
+        let latest_captured = second.received_at;
+        let initial_idr = encoder.prime(first, second)?;
+        Ok(Self { source, encoder, config: video_config, initial_idr, latest_captured,
+            width: profile.width, height: profile.height })
     }
 
     pub(crate) fn attach(
@@ -108,7 +108,11 @@ impl<S: FrameSource> PreparedStockVideo<S> {
         let mut pipeline = SoftwareVideoPipeline::new(
             self.source, self.encoder, sender, self.width, self.height, self.width, self.height,
         )?;
-        pipeline.first_frame = Some(self.first_frame);
+        pipeline.stream_epoch = self.initial_idr.received_at.expect("preflight validated the capture timestamp");
+        pipeline.initial_idr = Some(self.initial_idr);
+        pipeline.submitted_frames = 2;
+        pipeline.health.captured_frames = 2;
+        pipeline.latest_frame_received_at = Some(self.latest_captured);
         Ok(pipeline)
     }
 }
@@ -116,7 +120,7 @@ impl<S: FrameSource> PreparedStockVideo<S> {
 /// Synchronous producer path. Keep `pump_once` on a dedicated media thread.
 pub struct SoftwareVideoPipeline<S: FrameSource> {
     source: S,
-    first_frame: Option<CapturedFrame>,
+    initial_idr: Option<EncodedAccessUnit>,
     encoder: FfmpegH264Encoder,
     sender: MoonlightUdpSender,
     stream_epoch: Instant,
@@ -227,7 +231,7 @@ impl<S: FrameSource> SoftwareVideoPipeline<S> {
             return Err(PipelineError::ConfigurationMismatch);
         }
         Ok(Self {
-            source, first_frame: None, encoder, sender, stream_epoch: Instant::now(),
+            source, initial_idr: None, encoder, sender, stream_epoch: Instant::now(),
             submitted_frames: 0, next_frame_index: 1,
             health: PipelineHealth::default(), latest_frame_received_at: None,
         })
@@ -236,7 +240,8 @@ impl<S: FrameSource> SoftwareVideoPipeline<S> {
     /// Captures and submits one frame, then sends an access unit if FFmpeg has completed
     /// one. AUD framing means the first output commonly becomes available after frame 2.
     pub fn pump_once(&mut self) -> Result<PipelineStep, PipelineError> {
-        let frame = match self.first_frame.take().map_or_else(|| self.source.next_frame(), Ok) {
+        if let Some(unit) = self.initial_idr.take() { return self.send(unit); }
+        let frame = match self.source.next_frame() {
             Ok(frame) => frame,
             Err(error) => {
                 self.health.capture_failures = self.health.capture_failures.saturating_add(1);
@@ -272,11 +277,11 @@ impl<S: FrameSource> SoftwareVideoPipeline<S> {
 
     /// Closes encoder input, sends any final buffered access units, and returns send stats.
     pub fn finish(self) -> Result<Vec<(u32, MoonlightSendStats)>, PipelineError> {
-        let SoftwareVideoPipeline { encoder, sender, stream_epoch, next_frame_index, .. } = self;
+        let SoftwareVideoPipeline { encoder, sender, stream_epoch, next_frame_index, initial_idr, .. } = self;
         let mut sender = sender;
         let mut next_frame_index = next_frame_index;
         let mut sent = Vec::new();
-        for unit in encoder.finish().map_err(PipelineError::Encoder)? {
+        for unit in initial_idr.into_iter().chain(encoder.finish().map_err(PipelineError::Encoder)?) {
             let frame_index = next_frame_index;
             let stats = send_unit(&mut sender, stream_epoch, frame_index, unit)?;
             sent.push((frame_index, stats));

@@ -53,6 +53,18 @@ jobs:
             cargo test -p aphelion-streamer pinned_stock_moonlight_client_receives_actual_h264_and_opus -- --nocapture
           APHELION_STOCK_STATUS_RECORDS="$status" \
             cargo test -p aphelion-supervisor --bin native-worker pinned_stock_client_wire_records_reach_supervisor_lifecycle -- --nocapture
+      - name: Reject explicitly selected NVENC on the GPU-less runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CUDA_VISIBLE_DEVICES=""
+          if ./target/debug/aphelion-video-host probe-nvenc >"$RUNNER_TEMP/probe-nvenc.log" 2>&1; then
+            echo "NVENC probe unexpectedly passed without a GPU"; exit 1
+          fi
+          cat "$RUNNER_TEMP/probe-nvenc.log"
+          grep -F "selected NVIDIA NVENC H.264 encoder is unavailable" "$RUNNER_TEMP/probe-nvenc.log"
+          APHELION_EXPECT_NO_NVENC=1 cargo test -p aphelion-streamer unavailable_nvenc_rejects_play_without_software_fallback -- --nocapture
+
       - name: Supervise the real opt-in native host
         run: APHELION_TEST_NATIVE_PROCESS=1 cargo test -p aphelion-supervisor --test native_supervisor -- --nocapture
 

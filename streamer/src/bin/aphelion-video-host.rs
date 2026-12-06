@@ -26,6 +26,7 @@ mod linux {
         thread::{self, JoinHandle}, time::Duration,
     };
     use aphelion_streamer::{
+        encoder::H264Backend,
         moonlight_bootstrap::MoonlightBootstrapService,
         moonlight_discovery::{AppId, DiscoveryApp, MoonlightDiscovery},
         moonlight_launch_broker::{MoonlightLaunchBroker, StockAudioSession},
@@ -42,8 +43,9 @@ mod linux {
     type ErrorBox = Box<dyn Error + Send + Sync>;
     const USAGE: &str = concat!(
         "aphelion-video-host init STATE_DIR CERT.der KEY.pkcs8.der\n",
-        "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD]\n",
-        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input]\n",
+        "aphelion-video-host probe-nvenc\n",
+        "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=nvenc]\n",
+        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
         "No mDNS. Video is the default; audio requires a named source and input requires local portal consent."
     );
@@ -51,6 +53,18 @@ mod linux {
 
     pub fn run() -> Result<(), ErrorBox> {
         let mut args: Vec<_> = std::env::args().skip(1).collect();
+        let requested: Vec<_> = args.iter().filter_map(|arg| arg.strip_prefix("--encoder=")).collect();
+        let video_encoder = match requested.as_slice() {
+            [] | ["software"] => H264Backend::Software,
+            ["nvenc"] => H264Backend::Nvenc,
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose one of --encoder=software or --encoder=nvenc").into()),
+        };
+        if !requested.is_empty() {
+            if !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal")) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--encoder is only valid for serving").into());
+            }
+            args.retain(|arg| !arg.starts_with("--encoder="));
+        }
         let input_count = args.iter().filter(|arg| arg.as_str() == "--input").count();
         if input_count > 1 || (input_count == 1 && args.first().map(String::as_str) != Some("serve-portal")) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "--input requires the local serve-portal chooser").into());
@@ -67,11 +81,17 @@ mod linux {
         } else { None };
         match args.as_slice() {
             [flag] if flag == "--help" || flag == "-h" => { println!("{USAGE}"); Ok(()) }
+            [cmd] if cmd == "probe-nvenc" => {
+                check_encoder(H264Backend::Nvenc)?;
+                println!("NVENC produced an H.264 IDR at 128x128 and 30 FPS");
+                Ok(())
+            }
             [cmd, state, cert, key] if cmd == "init" => initialize(state.as_ref(), cert.as_ref(), key.as_ref()),
             [cmd, state, ip, http, https, node, tail @ ..] if cmd == "serve" && tail.len() <= 1 => {
+                check_encoder(video_encoder)?;
                 let remote = tail.first().map(|fd| inherited_portal_remote(fd)).transpose()?;
                 let node = node.parse()?;
-                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, stop_flag()?, audio,
+                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, stop_flag()?, audio, video_encoder,
                     move |broker, desktop| match remote {
                         Some(remote) => broker.with_portal_pipewire_remote(desktop, node, remote),
                         None => broker.with_authorized_pipewire(desktop, node),
@@ -79,7 +99,7 @@ mod linux {
                 )
             }
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
-                serve_portal(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, audio, input)
+                serve_portal(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, audio, input, video_encoder)
             }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
         }
@@ -123,18 +143,25 @@ mod linux {
         Ok(stopping)
     }
 
-    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool) -> Result<(), ErrorBox> {
+    fn check_encoder(backend: H264Backend) -> Result<(), ErrorBox> {
+        backend.verify_device().map_err(|error| io::Error::other(format!(
+            "selected NVIDIA NVENC H.264 encoder is unavailable; check FFmpeg NVENC support and the NVIDIA driver: {error}"
+        )).into())
+    }
+
+    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool, video_encoder: H264Backend) -> Result<(), ErrorBox> {
         // Fail on an uninitialized host before asking the desktop owner to share.
         if MoonlightPairingStore::open(state)?.load_server_identity()?.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity").into());
         }
+        check_encoder(video_encoder)?;
         let stopping = stop_flag()?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         if input {
             let grant = runtime.block_on(super::portal::RemoteGrant::authorize(stopping.clone()))
                 .map_err(|error| io::Error::other(format!("desktop input authorization failed: {error}")))?;
             let (node, provider, backend) = (grant.node(), grant.remote_provider(runtime.handle().clone()), grant.input(runtime.handle().clone()));
-            let result = serve(state, ip, http, https, stopping, audio, move |broker, desktop| {
+            let result = serve(state, ip, http, https, stopping, audio, video_encoder, move |broker, desktop| {
                 broker.with_portal_remote_provider(desktop, node, provider)?.with_approved_desktop_input(backend)
             });
             runtime.block_on(grant.close());
@@ -144,7 +171,7 @@ mod linux {
             .map_err(|error| io::Error::other(format!("desktop authorization failed: {error}")))?;
         let node = grant.node();
         let provider = grant.remote_provider(runtime.handle().clone());
-        let result = serve(state, ip, http, https, stopping, audio, move |broker, desktop| {
+        let result = serve(state, ip, http, https, stopping, audio, video_encoder, move |broker, desktop| {
             broker.with_portal_remote_provider(desktop, node, provider)
         });
         runtime.block_on(grant.close());
@@ -152,7 +179,7 @@ mod linux {
     }
 
     fn serve(
-        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>, audio: Option<String>,
+        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>, audio: Option<String>, video_encoder: H264Backend,
         prepare: impl FnOnce(MoonlightLaunchBroker, AppId) -> io::Result<MoonlightLaunchBroker>,
     ) -> Result<(), ErrorBox> {
         if stopping.load(Ordering::Acquire) {
@@ -168,7 +195,7 @@ mod linux {
                 title: if audio.is_some() { "Desktop (stereo audio)" } else { "Desktop (video only)" }.into(),
             }],
         )?);
-        let broker = prepare(MoonlightLaunchBroker::new(ip)?, desktop)?;
+        let broker = prepare(MoonlightLaunchBroker::new(ip)?.with_video_encoder(video_encoder), desktop)?;
         let broker = Arc::new(match audio { Some(source) => broker.with_pulse_audio(source)?, None => broker });
         let paired = Arc::new(PairedTlsHttpListener::bind(
             SocketAddr::new(ip, https), &identity.certificate_der, identity.private_key_pkcs8_der(),

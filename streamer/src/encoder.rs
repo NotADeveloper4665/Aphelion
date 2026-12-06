@@ -1,4 +1,4 @@
-//! Low-latency software H.264 encoder adapter backed by FFmpeg's CLI.
+//! Low-latency H.264 encoder adapter backed by FFmpeg's CLI.
 //!
 //! The adapter is a real process boundary: raw BGRA frames enter over stdin and Annex-B
 //! access units leave over stdout. A bounded channel propagates backpressure. The first
@@ -15,6 +15,31 @@ use std::{
 };
 
 use crate::capture::CapturedFrame;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum H264Backend {
+    #[default]
+    Software,
+    Nvenc,
+}
+
+impl H264Backend {
+    /// Probe the actual selected encoder/device, not FFmpeg's advertised codec list.
+    /// This uses only generated pixels and requests no desktop permission.
+    pub fn verify_device(self) -> Result<(), EncoderError> {
+        if self == Self::Software { return Ok(()); }
+        let config = EncoderConfig { width: 128, height: 128, frames_per_second: 30, bitrate_kbps: 500 };
+        let mut encoder = FfmpegH264Encoder::spawn_backend(config, self)?;
+        let first = CapturedFrame {
+            width: config.width, height: config.height, received_at: Instant::now(),
+            bgra: vec![0; 128 * 128 * 4].into(),
+        };
+        let mut second = first.clone();
+        second.received_at = Instant::now();
+        encoder.prime(first, second)?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderConfig {
@@ -55,6 +80,8 @@ pub enum EncoderError {
     Read(io::Error),
     ProcessExited(Option<i32>),
     ReaderPanicked,
+    PrimeTimeout,
+    MissingInitialIdr,
 }
 
 impl std::fmt::Display for EncoderError {
@@ -67,14 +94,16 @@ impl std::fmt::Display for EncoderError {
             Self::Write(error) => write!(f, "cannot write frame to FFmpeg: {error}"),
             Self::Read(error) => write!(f, "cannot read H.264 output from FFmpeg: {error}"),
             Self::ProcessExited(code) => write!(f, "FFmpeg encoder exited with status {code:?}"),
-            Self::ReaderPanicked => f.write_str("FFmpeg output reader thread panicked"),
+            Self::ReaderPanicked => f.write_str("FFmpeg pipe thread panicked"),
+            Self::PrimeTimeout => f.write_str("FFmpeg did not produce an initial H.264 access unit before the deadline"),
+            Self::MissingInitialIdr => f.write_str("initial H.264 access unit did not contain an AUD, SPS, PPS, and IDR"),
         }
     }
 }
 
 impl std::error::Error for EncoderError {}
 
-/// Blocking software H.264 encoder. Keep it on the media thread and consume access units
+/// Blocking FFmpeg H.264 encoder. Keep it on the media thread and consume access units
 /// while submitting frames so its two-unit output queue can apply bounded backpressure.
 pub struct FfmpegH264Encoder {
     config: EncoderConfig,
@@ -92,20 +121,32 @@ impl FfmpegH264Encoder {
     }
 
     pub fn spawn_with_program(config: EncoderConfig, program: &str) -> Result<Self, EncoderError> {
+        Self::spawn_backend_with_program(config, H264Backend::Software, program)
+    }
+
+    pub fn spawn_backend(config: EncoderConfig, backend: H264Backend) -> Result<Self, EncoderError> {
+        Self::spawn_backend_with_program(config, backend, "ffmpeg")
+    }
+
+    fn spawn_backend_with_program(config: EncoderConfig, backend: H264Backend, program: &str) -> Result<Self, EncoderError> {
         let frame_bytes = config.validate()?;
-        let args = vec![
-            "-hide_banner".to_owned(), "-loglevel".into(), "error".into(), "-f".into(), "rawvideo".into(),
-            "-pixel_format".into(), "bgra".into(), "-video_size".into(), format!("{}x{}", config.width, config.height),
-            "-framerate".into(), config.frames_per_second.to_string(), "-i".into(), "pipe:0".into(), "-an".into(),
-            "-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into(), "-tune".into(), "zerolatency".into(),
-            "-b:v".into(), format!("{}k", config.bitrate_kbps), "-x264-params".into(), "aud=1:repeat-headers=1".into(),
-            "-f".into(), "h264".into(), "pipe:1".into(),
-        ];
-        let mut child = Command::new(program)
-            .args(args)
+        let mut command = Command::new(program);
+        command.args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "bgra",
+            "-video_size", &format!("{}x{}", config.width, config.height),
+            "-framerate", &config.frames_per_second.to_string(), "-i", "pipe:0", "-an"]);
+        match backend {
+            H264Backend::Software => command.args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-x264-params", "aud=1:repeat-headers=1"]),
+            H264Backend::Nvenc => command.args(["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ull",
+                "-pix_fmt", "yuv420p", "-profile:v", "high", "-bf", "0", "-rc-lookahead", "0",
+                "-delay", "0", "-zerolatency", "1", "-aud", "1", "-rc", "cbr",
+                "-g", &config.frames_per_second.saturating_mul(2).to_string(), "-flush_packets", "1"]),
+        };
+        let mut child = command
+            .args(["-b:v", &format!("{}k", config.bitrate_kbps), "-f", "h264", "pipe:1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if backend == H264Backend::Nvenc { Stdio::inherit() } else { Stdio::null() })
             .spawn()
             .map_err(EncoderError::Spawn)?;
         let Some(stdin) = child.stdin.take() else {
@@ -133,10 +174,51 @@ impl FfmpegH264Encoder {
         Ok(Self { config, frame_bytes, child, stdin: Some(stdin), output, reader: Some(reader), timestamps })
     }
 
-    pub fn submit(&mut self, frame: &CapturedFrame) -> Result<(), EncoderError> {
+    fn validate_frame(&self, frame: &CapturedFrame) -> Result<(), EncoderError> {
         if frame.width != self.config.width || frame.height != self.config.height || frame.bgra.len() != self.frame_bytes {
             return Err(EncoderError::FrameMismatch { expected: self.frame_bytes, received: frame.bgra.len() });
         }
+        Ok(())
+    }
+
+    /// Use the live encoder, not a separate test process. The next AUD
+    /// closes the first access unit. Keep the resulting IDR for playback.
+    pub(crate) fn prime(&mut self, first: CapturedFrame, second: CapturedFrame) -> Result<EncodedAccessUnit, EncoderError> {
+        self.validate_frame(&first)?;
+        self.validate_frame(&second)?;
+        let initial_time = first.received_at;
+        let mut stdin = self.stdin.take().ok_or(EncoderError::ProcessExited(None))?;
+        self.timestamps.lock().expect("encoder timestamp queue poisoned").extend([initial_time, second.received_at]);
+        let (written, completion) = mpsc::sync_channel(1);
+        let writer = thread::Builder::new().name("aphelion-h264-prime".into()).spawn(move || {
+            let result = stdin.write_all(&first.bgra).and_then(|_| stdin.write_all(&second.bgra))
+                .and_then(|_| stdin.flush()).map(|_| stdin);
+            let _ = written.send(result);
+        }).map_err(EncoderError::Spawn)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = (|| {
+            let unit = self.receive_timeout(deadline.saturating_duration_since(Instant::now()))?
+                .ok_or(EncoderError::PrimeTimeout)?;
+            let stdin = completion.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| EncoderError::PrimeTimeout)?.map_err(EncoderError::Write)?;
+            let has = |kind| unit.nals.iter().any(|nal| nal.first().is_some_and(|header| header & 0x1f == kind));
+            if unit.received_at != Some(initial_time) || ![9, 7, 8, 5].into_iter().all(has) {
+                return Err(EncoderError::MissingInitialIdr);
+            }
+            self.stdin = Some(stdin);
+            Ok(unit)
+        })();
+        if result.is_err() {
+            // Unblock a writer stalled on the pipe, then reap this exact FFmpeg child.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        writer.join().map_err(|_| EncoderError::ReaderPanicked)?;
+        result
+    }
+
+    pub fn submit(&mut self, frame: &CapturedFrame) -> Result<(), EncoderError> {
+        self.validate_frame(frame)?;
         self.timestamps.lock().expect("encoder timestamp queue poisoned").push_back(frame.received_at);
         let stdin = self.stdin.as_mut().ok_or(EncoderError::ProcessExited(None))?;
         let result = stdin.write_all(&frame.bgra).and_then(|_| stdin.flush());
