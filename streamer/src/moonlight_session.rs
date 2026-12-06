@@ -113,6 +113,11 @@ struct CachedResponse {
     event: SessionEvent,
 }
 
+struct StockNegotiation {
+    described: bool,
+    ping_token: String,
+}
+
 pub struct MoonlightRtspSession {
     session_id: String,
     state: SessionState,
@@ -122,11 +127,12 @@ pub struct MoonlightRtspSession {
     stream_profile: Option<MoonlightStreamProfile>,
     media_ports: Option<MoonlightMediaPorts>,
     negotiated_ports: [Option<NegotiatedTrackPorts>; 3],
+    stock: Option<StockNegotiation>,
 }
 
 impl MoonlightRtspSession {
     pub fn new(session_id: impl Into<String>) -> Self {
-        Self { session_id: session_id.into(), state: SessionState::AwaitingAnnounce, tracks: 0, cache: VecDeque::new(), highest_cseq: None, stream_profile: None, media_ports: None, negotiated_ports: [None; 3] }
+        Self { session_id: session_id.into(), state: SessionState::AwaitingAnnounce, tracks: 0, cache: VecDeque::new(), highest_cseq: None, stream_profile: None, media_ports: None, negotiated_ports: [None; 3], stock: None }
     }
 
     /// Construct a session after the media layer has bound the server-side UDP pairs.
@@ -134,6 +140,18 @@ impl MoonlightRtspSession {
         let mut session = Self::new(session_id);
         session.media_ports = Some(media_ports);
         session
+    }
+
+    pub(crate) fn for_stock_client(
+        session_id: String, media_ports: MoonlightMediaPorts, ping_token: String,
+    ) -> Self {
+        let mut session = Self::with_media_ports(session_id, media_ports);
+        session.stock = Some(StockNegotiation { described: false, ping_token });
+        session
+    }
+
+    pub(crate) fn stock_track_is_configured(&self, track: MediaTrack) -> bool {
+        self.stock.is_some() && self.tracks & track.bit() != 0
     }
 
     pub fn state(&self) -> SessionState { self.state }
@@ -180,8 +198,16 @@ impl MoonlightRtspSession {
         }
         if method == "OPTIONS" {
             let mut output = result(request.cseq, 200, "OK", SessionEvent::None, false);
-            output.response.headers.push(("Public".into(), "OPTIONS, ANNOUNCE, SETUP, PLAY, GET_PARAMETER, TEARDOWN".into()));
+            let methods = if self.stock.is_some() {
+                "OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY, TEARDOWN"
+            } else {
+                "OPTIONS, ANNOUNCE, SETUP, PLAY, GET_PARAMETER, TEARDOWN"
+            };
+            output.response.headers.push(("Public".into(), methods.into()));
             return output;
+        }
+        if self.stock.is_some() {
+            return self.handle_stock(request, &method);
         }
         if method == "ANNOUNCE" {
             if self.state != SessionState::AwaitingAnnounce || request.body.is_empty() {
@@ -268,6 +294,115 @@ impl MoonlightRtspSession {
         }
         result(request.cseq, 405, "Method Not Allowed", SessionEvent::None, false)
     }
+
+    fn handle_stock(&mut self, request: &RtspRequest, method: &str) -> SessionResult {
+        let stock = self.stock.as_mut().expect("stock request routed to stock session");
+        let ports = self.media_ports.expect("stock constructor requires reserved ports");
+        let seq = request.cseq;
+        let has_session = request.header("session").is_some_and(|value| session_matches(value, &self.session_id));
+        let mut output = result(seq, 200, "OK", SessionEvent::None, false);
+        match method {
+            "DESCRIBE" if self.state == SessionState::AwaitingAnnounce && self.tracks == 0 => {
+                stock.described = true;
+                output.response.headers.push(("Content-Type".into(), "application/sdp".into()));
+                // No audio, input, surround, or optional encryption capabilities are
+                // advertised before the managed media path actually provides them.
+                output.response.body = format!(
+                    "v=0\r\ns=Aphelion\r\nt=0 0\r\nm=video {} RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:streamid=video/0/0\r\n",
+                    ports.video.rtp(),
+                ).into_bytes();
+            }
+            "SETUP" if stock.described && matches!(self.state, SessionState::AwaitingAnnounce | SessionState::Configuring) => {
+                let Some(track) = stock_track(&request.target) else {
+                    return result(seq, 404, "Not Found", SessionEvent::None, false);
+                };
+                if !stock_udp_transport(request.header("transport")) {
+                    return result(seq, 461, "Unsupported Transport", SessionEvent::None, false);
+                }
+                if (self.tracks != 0 || request.header("session").is_some()) && !has_session {
+                    return result(seq, 454, "Session Not Found", SessionEvent::None, false);
+                }
+                if self.tracks & track.bit() != 0 {
+                    return result(seq, 455, "Track Already Configured", SessionEvent::None, false);
+                }
+                let port = match track {
+                    MediaTrack::Video => ports.video,
+                    MediaTrack::Audio => ports.audio,
+                    MediaTrack::Control => ports.control,
+                };
+                // The client's X-GS-ClientPort is a protocol placeholder, not
+                // a peer address. Only the validated UDP ping can bind a peer.
+                self.tracks |= track.bit();
+                self.state = SessionState::Configuring;
+                output.event = SessionEvent::TrackConfigured(track);
+                output.response.headers.push(("Session".into(), self.session_id.clone()));
+                output.response.headers.push(("Transport".into(), format!("server_port={}-{}", port.rtp(), port.rtcp())));
+                if track != MediaTrack::Control {
+                    output.response.headers.push(("X-SS-Ping-Payload".into(), stock.ping_token.clone()));
+                }
+            }
+            "ANNOUNCE" if self.state == SessionState::Configuring && self.tracks == 7 => {
+                if !has_session {
+                    return result(seq, 454, "Session Not Found", SessionEvent::None, false);
+                }
+                if request.header("content-type").is_none_or(|value| !value.eq_ignore_ascii_case("application/sdp")) {
+                    return result(seq, 415, "Unsupported Media Type", SessionEvent::None, false);
+                }
+                let Ok(profile) = parse_moonlight_sdp(&request.body) else {
+                    return result(seq, 400, "Invalid SDP", SessionEvent::None, false);
+                };
+                if profile.codec != VideoCodec::H264 || profile.encryption_flags != 0 {
+                    return result(seq, 415, "Unsupported Media Profile", SessionEvent::None, false);
+                }
+                self.stream_profile = Some(profile);
+                self.state = SessionState::Ready;
+                output.event = SessionEvent::Announced;
+                output.response.headers.push(("Session".into(), self.session_id.clone()));
+            }
+            "PLAY" if self.state == SessionState::Ready => {
+                if !has_session {
+                    return result(seq, 454, "Session Not Found", SessionEvent::None, false);
+                }
+                return result(seq, 503, "Media Pipeline Unavailable", SessionEvent::None, false);
+            }
+            "TEARDOWN" if has_session => {
+                self.state = SessionState::Closed;
+                output.event = SessionEvent::Teardown;
+                output.response.headers.push(("Session".into(), self.session_id.clone()));
+            }
+            "TEARDOWN" => return result(seq, 454, "Session Not Found", SessionEvent::None, false),
+            "DESCRIBE" | "SETUP" | "ANNOUNCE" | "PLAY" => {
+                return result(seq, 455, "Method Not Valid in This State", SessionEvent::None, false);
+            }
+            _ => return result(seq, 405, "Method Not Allowed", SessionEvent::None, false),
+        }
+        output
+    }
+}
+
+fn stock_track(target: &str) -> Option<MediaTrack> {
+    let target = target.split_once("streamid=")?.1;
+    match target {
+        "video" | "video/0/0" => Some(MediaTrack::Video),
+        "audio" | "audio/0/0" => Some(MediaTrack::Audio),
+        "control" | "control/1/0" | "control/13/0" => Some(MediaTrack::Control),
+        _ => None,
+    }
+}
+
+fn stock_udp_transport(header: Option<&str>) -> bool {
+    let Some(header) = header.map(str::trim) else { return false };
+    if header.is_empty() { return true; }
+    let mut parameters = header.split(';').map(str::trim);
+    let Some(first) = parameters.next() else { return false };
+    first.eq_ignore_ascii_case("unicast") && parameters.all(|parameter| {
+        parameter.split_once('=').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("X-GS-ClientPort")
+                && value.split_once('-').is_some_and(|(rtp, rtcp)| {
+                    rtp.parse::<u16>().is_ok() && rtcp.parse::<u16>().is_ok()
+                })
+        })
+    })
 }
 
 fn session_matches(value: &str, expected: &str) -> bool {

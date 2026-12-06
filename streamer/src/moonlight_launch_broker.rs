@@ -10,13 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rand::{distributions::Alphanumeric, rngs::OsRng, Rng};
+use subtle::ConstantTimeEq;
+
 use crate::{
     http::HttpRequest,
     moonlight_discovery::{AppId, MoonlightDiscovery},
     moonlight_launch::MoonlightLaunchCrypto,
     moonlight_pairing::PairedClient,
     moonlight_rtsp_crypto::MoonlightRtspCipher,
-    moonlight_session::{MoonlightRtspSession, SessionEvent, SessionState},
+    moonlight_session::{MediaTrack, MoonlightMediaPorts, MoonlightRtspSession, SessionEvent, SessionState},
+    moonlight_video::ReservedUdpPortPair,
     rtsp_connection::{serve_encrypted_rtsp_transaction, RtspConnectionError},
     tls_http::{HttpResponse, HttpStatus},
 };
@@ -49,7 +53,70 @@ struct Launch {
     listener: TcpListener,
     cipher: MoonlightRtspCipher,
     session: MoonlightRtspSession,
+    media: LaunchMedia,
     expires: Instant,
+}
+
+struct LaunchMedia {
+    video: ReservedUdpPortPair,
+    audio: ReservedUdpPortPair,
+    control: ReservedUdpPortPair,
+    ping_token: [u8; 16],
+    video_peer: Option<SocketAddr>,
+    audio_peer: Option<SocketAddr>,
+}
+
+impl LaunchMedia {
+    fn bind(ip: IpAddr) -> io::Result<Self> {
+        let video = ReservedUdpPortPair::bind(ip)?;
+        let audio = ReservedUdpPortPair::bind(ip)?;
+        let control = ReservedUdpPortPair::bind(ip)?;
+        video.rtp_socket().set_nonblocking(true)?;
+        audio.rtp_socket().set_nonblocking(true)?;
+        let mut ping_token = [0; 16];
+        for (byte, random) in ping_token.iter_mut().zip(OsRng.sample_iter(Alphanumeric)) {
+            *byte = random;
+        }
+        Ok(Self { video, audio, control, ping_token, video_peer: None, audio_peer: None })
+    }
+
+    fn ports(&self) -> MoonlightMediaPorts {
+        MoonlightMediaPorts { video: self.video.ports(), audio: self.audio.ports(), control: self.control.ports() }
+    }
+
+    fn poll_track(&mut self, track: MediaTrack, expected_ip: IpAddr) -> io::Result<Option<SocketAddr>> {
+        let (socket, peer) = match track {
+            MediaTrack::Video => (self.video.rtp_socket(), &mut self.video_peer),
+            MediaTrack::Audio => (self.audio.rtp_socket(), &mut self.audio_peer),
+            MediaTrack::Control => return Ok(None),
+        };
+        if peer.is_some() { return Ok(None); }
+        // SS_PING is exactly a 16-byte ASCII payload and a 32-bit sequence.
+        // One extra byte makes oversized datagrams distinguishable after recv truncation.
+        let mut packet = [0_u8; 21];
+        for _ in 0..8 {
+            match socket.recv_from(&mut packet) {
+                Ok((20, from)) if normalize(from.ip()) == expected_ip
+                    && bool::from(packet[..16].ct_eq(self.ping_token.as_slice())) => {
+                        *peer = Some(from);
+                        return Ok(Some(from));
+                    }
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug)]
+pub struct MediaPeer {
+    pub client_id: String,
+    pub app_id: AppId,
+    pub track: MediaTrack,
+    pub address: SocketAddr,
 }
 
 #[derive(Debug)]
@@ -125,8 +192,12 @@ impl MoonlightLaunchBroker {
             return launch_failure(HttpStatus::ServiceUnavailable, 503);
         };
 
+        let Ok(media) = LaunchMedia::bind(self.local_ip) else {
+            return launch_failure(HttpStatus::ServiceUnavailable, 503);
+        };
+        let ping_token = String::from_utf8(media.ping_token.to_vec()).expect("alphanumeric ping token");
         let client_id = client.client_id().to_owned();
-        let expires = now + LAUNCH_LIFETIME;
+        let expires = Instant::now() + LAUNCH_LIFETIME;
         let session_id = format!("{:032x}", rand::random::<u128>());
         state.used_keys.insert(key_hash);
         state.launches.push(Slot {
@@ -134,7 +205,8 @@ impl MoonlightLaunchBroker {
             expires,
             state: Arc::new(Mutex::new(Launch {
                 client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener, cipher,
-                session: MoonlightRtspSession::new(session_id), expires,
+                session: MoonlightRtspSession::for_stock_client(session_id, media.ports(), ping_token),
+                media, expires,
             })),
         });
         HttpResponse::xml(HttpStatus::Ok, format!(
@@ -146,13 +218,7 @@ impl MoonlightLaunchBroker {
     /// transaction with a hard I/O deadline and retain session state for the next.
     /// Call from a control worker rather than an async media thread.
     pub fn poll_rtsp(&self) -> Result<Option<LaunchTransaction>, RtspConnectionError> {
-        let pending: Vec<_> = {
-            let mut state = self.state.lock().map_err(|_| lock_error())?;
-            let now = Instant::now();
-            state.launches.retain(|lease| lease.expires > now);
-            state.launches.iter().map(|slot| slot.state.clone()).collect()
-        };
-        for slot in pending {
+        for slot in self.active_launches()? {
             let mut launch = match slot.try_lock() {
                 Ok(launch) => launch,
                 Err(TryLockError::WouldBlock) => continue,
@@ -186,6 +252,38 @@ impl MoonlightLaunchBroker {
             return Ok(Some(info));
         }
         Ok(None)
+    }
+
+    /// Locate stock Moonlight's real audio/video source ports from the initial
+    /// per-launch ping. A reported peer is pinned for that track until expiry.
+    /// Control-channel association is a separate ENet handshake.
+    pub fn poll_media_peers(&self) -> Result<Vec<MediaPeer>, RtspConnectionError> {
+        let mut peers = Vec::new();
+        for slot in self.active_launches()? {
+            let mut launch = match slot.try_lock() {
+                Ok(launch) => launch,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(lock_error()),
+            };
+            if launch.expires <= Instant::now() || launch.session.state() == SessionState::Closed {
+                continue;
+            }
+            let expected = launch.expected_peer;
+            for track in [MediaTrack::Video, MediaTrack::Audio] {
+                if !launch.session.stock_track_is_configured(track) { continue; }
+                if let Some(address) = launch.media.poll_track(track, expected).map_err(RtspConnectionError::Io)? {
+                    peers.push(MediaPeer { client_id: launch.client_id.clone(), app_id: launch.app_id, track, address });
+                }
+            }
+        }
+        Ok(peers)
+    }
+
+    fn active_launches(&self) -> Result<Vec<Arc<Mutex<Launch>>>, RtspConnectionError> {
+        let mut state = self.state.lock().map_err(|_| lock_error())?;
+        let now = Instant::now();
+        state.launches.retain(|lease| lease.expires > now);
+        Ok(state.launches.iter().map(|slot| slot.state.clone()).collect())
     }
 }
 
@@ -221,8 +319,16 @@ mod tests {
         tls_http::{tests::TestServerCertVerifier, PairedTlsHttpListener},
     };
 
+    fn header<'a>(response: &'a str, name: &str) -> &'a str {
+        response.lines().find_map(|line| line.strip_prefix(name)).unwrap()
+    }
+
+    fn port(response: &str) -> u16 {
+        header(response, "Transport: server_port=").split_once('-').unwrap().0.parse().unwrap()
+    }
+
     #[test]
-    fn paired_https_launch_binds_peer_and_preserves_cipher_across_stock_rtsp_connections() {
+    fn paired_launch_negotiates_stock_rtsp_and_binds_real_udp_peer_without_claiming_playback() {
         const SERVER_CERT: &[u8] = include_bytes!("../tests/fixtures/server-cert.der");
         const SERVER_KEY: &[u8] = include_bytes!("../tests/fixtures/server-key.der");
         const CLIENT_CERT: &[u8] = include_bytes!("../tests/fixtures/client-cert.der");
@@ -284,10 +390,13 @@ mod tests {
         drop(foreign);
         slot.lock().unwrap().expected_peer = address.ip();
 
-        for sequence in 1..=2 {
+        let transact = |sequence, method: &str, target: &str, headers: &str, body: &str| {
             let mut client = TcpStream::connect(address).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let request = format!("OPTIONS * RTSP/1.0\r\nCSeq: {sequence}\r\n\r\n");
+            let request = format!(
+                "{method} {target} RTSP/1.0\r\nCSeq: {sequence}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                body.len(),
+            );
             client.write_all(&client_encrypted_record(&KEY, sequence, request.as_bytes())).unwrap();
             let transaction = broker.poll_rtsp().unwrap().expect("queued encrypted request");
             assert_eq!(transaction.client_id, "verified-phone");
@@ -297,9 +406,59 @@ mod tests {
             client.read_to_end(&mut wire).unwrap();
             assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), sequence);
             let plaintext = String::from_utf8(decrypt_host_record(&KEY, &wire)).unwrap();
-            assert!(plaintext.starts_with("RTSP/1.0 200 OK"));
             assert!(plaintext.lines().any(|line| line == format!("CSeq: {sequence}")));
+            (plaintext, transaction.event)
+        };
+        assert!(transact(1, "OPTIONS", "*", "", "").0.contains("DESCRIBE"));
+        let describe = transact(2, "DESCRIBE", "*", "", "").0;
+        assert!(describe.starts_with("RTSP/1.0 200 OK"));
+        assert!(describe.contains("a=rtpmap:96 H264/90000"));
+        assert!(!describe.contains("m=audio"));
+
+        let transport = "Transport: unicast;X-GS-ClientPort=50000-50001\r\n";
+        let (audio, event) = transact(3, "SETUP", "streamid=audio/0/0", transport, "");
+        assert_eq!(event, Some(SessionEvent::TrackConfigured(MediaTrack::Audio)));
+        assert!(audio.starts_with("RTSP/1.0 200 OK"));
+        let session = header(&audio, "Session: ");
+        let setup_headers = format!("Session: {session}\r\n{transport}");
+        let (video, event) = transact(4, "SETUP", "streamid=video/0/0", &setup_headers, "");
+        assert_eq!(event, Some(SessionEvent::TrackConfigured(MediaTrack::Video)));
+        let control = transact(5, "SETUP", "streamid=control/13/0", &setup_headers, "").0;
+        assert!(control.starts_with("RTSP/1.0 200 OK"));
+        let audio_port = port(&audio);
+        let video_port = port(&video);
+        let control_port = port(&control);
+        assert!(audio_port != video_port && audio_port != control_port && video_port != control_port);
+        for p in [audio_port, video_port, control_port] {
+            assert!(std::net::UdpSocket::bind((address.ip(), p)).is_err());
+            assert!(std::net::UdpSocket::bind((address.ip(), p + 1)).is_err());
         }
+        assert!(!video.contains("client_port"));
+
+        let client_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_udp.send_to(&[0; 20], (address.ip(), video_port)).unwrap();
+        assert!(broker.poll_media_peers().unwrap().is_empty());
+        let token = header(&video, "X-SS-Ping-Payload: ");
+        let mut ping = token.as_bytes().to_vec();
+        ping.extend_from_slice(&1_u32.to_be_bytes());
+        client_udp.send_to(&ping, (address.ip(), video_port)).unwrap();
+        let peers = broker.poll_media_peers().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].address, client_udp.local_addr().unwrap());
+        assert_eq!(peers[0].track, MediaTrack::Video);
+        assert_eq!(peers[0].client_id, "verified-phone");
+        client_udp.send_to(&ping, (address.ip(), video_port)).unwrap();
+        assert!(broker.poll_media_peers().unwrap().is_empty());
+
+        let sdp = "v=0\r\na=x-nv-video[0].clientViewportWd:1920\r\na=x-nv-video[0].clientViewportHt:1080\r\na=x-nv-video[0].maxFPS:60\r\na=x-nv-video[0].packetSize:1200\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:30000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\n";
+        let session_header = format!("Session: {session}\r\n");
+        let announce_headers = format!("{session_header}Content-Type: application/sdp\r\n");
+        let (announce, event) = transact(6, "ANNOUNCE", "*", &announce_headers, sdp);
+        assert!(announce.starts_with("RTSP/1.0 200 OK"));
+        assert_eq!(event, Some(SessionEvent::Announced));
+        let (play, event) = transact(7, "PLAY", "/", &session_header, "");
+        assert!(play.starts_with("RTSP/1.0 503 Media Pipeline Unavailable"));
+        assert_eq!(event, None);
 
         drop(slot);
         broker.state.lock().unwrap().launches[0].expires = Instant::now();
