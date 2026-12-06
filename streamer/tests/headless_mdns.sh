@@ -101,7 +101,12 @@ awk -F';' -v name="$publish" -v port="$port" '
 ' "$dir/resolved.log"
 stop_host
 browse >"$dir/stopped.log"
-if grep -Fq "$publish" "$dir/stopped.log"; then echo 'Service was not withdrawn'; exit 1; fi
+# A fresh browser can briefly see the cached record before it processes
+# the goodbye. Assert the final browse state as well as the TTL-zero packet.
+awk -F';' -v name="$publish" '
+    $4==name { state=$1 }
+    END { if (state!="" && state!="-") { print "Service remained advertised"; exit 1 } }
+' "$dir/stopped.log"
 kill -INT "$capture"
 wait "$capture"
 capture=
