@@ -66,7 +66,7 @@ with filename.open("x", encoding="ascii") as output:
     output.write(f"APHELION-MOONLIGHT-CLIENT 1\n{client_id.hex()}\n{name.hex()}\n{cert.hex()}\n")
 PY
 openssl x509 -inform DER -in "$fixtures/client-cert.der" -out "$dir/client.pem"
-openssl pkey -inform DER -in "$fixtures/client-key.pem" -out "$dir/client-key.pem"
+openssl pkey -inform DER -in "$fixtures/client-key.der" -out "$dir/client-key.pem"
 pin="sha256//$(openssl x509 -inform DER -in "$dir/server.der" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)"
 rikey="$(printf '31%.0s' {1..16})"
 url="https://$https/launch?appid=1&rikey=$rikey&rikeyid=-2&uniqueid=ci-headless-launcher"
