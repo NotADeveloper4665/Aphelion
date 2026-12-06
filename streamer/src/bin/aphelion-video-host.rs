@@ -28,7 +28,7 @@ mod linux {
     use aphelion_streamer::{
         moonlight_bootstrap::MoonlightBootstrapService,
         moonlight_discovery::{AppId, DiscoveryApp, MoonlightDiscovery},
-        moonlight_launch_broker::{MoonlightLaunchBroker, StockVideoSession},
+        moonlight_launch_broker::{MoonlightLaunchBroker, StockAudioSession, StockVideoSession},
         moonlight_pairing_coordinator::MoonlightPairingCoordinator,
         moonlight_pairing_store::MoonlightPairingStore,
         tls_http::{server_tls_config, PairedTlsHttpListener, TlsHttpError},
@@ -42,21 +42,29 @@ mod linux {
     const USAGE: &str = concat!(
         "aphelion-video-host init STATE_DIR CERT.der KEY.pkcs8.der\n",
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD]\n",
-        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT\n",
+        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
-        "Video only. Add the bound host manually in Moonlight; no mDNS, audio, or input."
+        "No mDNS or input. Video is the default. Audio requires a named Pulse source."
     );
     const IDLE: Duration = Duration::from_millis(4);
 
     pub fn run() -> Result<(), ErrorBox> {
-        let args: Vec<_> = std::env::args().skip(1).collect();
+        let mut args: Vec<_> = std::env::args().skip(1).collect();
+        let audio = if args.len() >= 2 && args[args.len() - 2] == "--audio-pulse" {
+            if !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal")) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--audio-pulse is only valid for serving").into());
+            }
+            let source = args.pop().unwrap();
+            args.pop();
+            Some(source)
+        } else { None };
         match args.as_slice() {
             [flag] if flag == "--help" || flag == "-h" => { println!("{USAGE}"); Ok(()) }
             [cmd, state, cert, key] if cmd == "init" => initialize(state.as_ref(), cert.as_ref(), key.as_ref()),
             [cmd, state, ip, http, https, node, tail @ ..] if cmd == "serve" && tail.len() <= 1 => {
                 let remote = tail.first().map(|fd| inherited_portal_remote(fd)).transpose()?;
                 let node = node.parse()?;
-                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, stop_flag()?,
+                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, stop_flag()?, audio,
                     move |broker, desktop| match remote {
                         Some(remote) => broker.with_portal_pipewire_remote(desktop, node, remote),
                         None => broker.with_authorized_pipewire(desktop, node),
@@ -64,7 +72,7 @@ mod linux {
                 )
             }
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
-                serve_portal(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?)
+                serve_portal(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, audio)
             }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
         }
@@ -108,7 +116,7 @@ mod linux {
         Ok(stopping)
     }
 
-    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16) -> Result<(), ErrorBox> {
+    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>) -> Result<(), ErrorBox> {
         // Fail on an uninitialized host before asking the desktop owner to share.
         if MoonlightPairingStore::open(state)?.load_server_identity()?.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity").into());
@@ -119,7 +127,7 @@ mod linux {
             .map_err(|error| io::Error::other(format!("desktop authorization failed: {error}")))?;
         let node = grant.node();
         let provider = grant.remote_provider(runtime.handle().clone());
-        let result = serve(state, ip, http, https, stopping, move |broker, desktop| {
+        let result = serve(state, ip, http, https, stopping, audio, move |broker, desktop| {
             broker.with_portal_remote_provider(desktop, node, provider)
         });
         runtime.block_on(grant.close());
@@ -127,7 +135,7 @@ mod linux {
     }
 
     fn serve(
-        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>,
+        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>, audio: Option<String>,
         prepare: impl FnOnce(MoonlightLaunchBroker, AppId) -> io::Result<MoonlightLaunchBroker>,
     ) -> Result<(), ErrorBox> {
         if stopping.load(Ordering::Acquire) {
@@ -139,9 +147,12 @@ mod linux {
         let host_id = u128::from_be_bytes(Sha256::digest(&identity.certificate_der)[..16].try_into().unwrap());
         let desktop = AppId::new(1).expect("positive desktop ID");
         let discovery = Arc::new(MoonlightDiscovery::new(
-            host_id, "Aphelion Rust Video".into(), vec![DiscoveryApp { id: desktop, title: "Desktop (video only)".into() }],
+            host_id, "Aphelion Rust Video".into(), vec![DiscoveryApp { id: desktop,
+                title: if audio.is_some() { "Desktop (stereo audio)" } else { "Desktop (video only)" }.into(),
+            }],
         )?);
-        let broker = Arc::new(prepare(MoonlightLaunchBroker::new(ip)?, desktop)?);
+        let broker = prepare(MoonlightLaunchBroker::new(ip)?, desktop)?;
+        let broker = Arc::new(match audio { Some(source) => broker.with_pulse_audio(source)?, None => broker });
         let paired = Arc::new(PairedTlsHttpListener::bind(
             SocketAddr::new(ip, https), &identity.certificate_der, identity.private_key_pkcs8_der(),
             MoonlightPairingStore::open(state)?,
@@ -215,6 +226,9 @@ mod linux {
             if let Ok(Some(video)) = broker.take_ready_video() {
                 videos.push(thread::spawn(move || run_video(video)));
             }
+            if let Ok(Some(audio)) = broker.take_ready_audio() {
+                videos.push(thread::spawn(move || run_audio(audio)));
+            }
             let mut i = 0;
             while i < videos.len() {
                 if videos[i].is_finished() {
@@ -229,6 +243,16 @@ mod linux {
         broker.shutdown();
         for task in listeners.into_iter().chain(videos) { let _ = task.join(); }
         Ok(())
+    }
+
+    fn run_audio(mut audio: StockAudioSession) {
+        loop {
+            match audio.pump_once() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => { eprintln!("Audio worker stopped: {error}"); break; }
+            }
+        }
     }
 
     fn run_video(mut video: StockVideoSession) {

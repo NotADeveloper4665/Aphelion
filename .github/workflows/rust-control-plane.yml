@@ -14,8 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install software encoder for Rust media integration coverage
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y ffmpeg
+      - name: Install FFmpeg and libopus for Rust media integration coverage
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y ffmpeg libopus-dev pkg-config
       - name: Build workspace
         run: cargo build --workspace 
       - name: Run tests

@@ -7,6 +7,7 @@
 
 use std::{collections::VecDeque, net::{IpAddr, SocketAddr}, num::NonZeroU32};
 
+use crate::moonlight_audio::StereoProfile;
 use crate::moonlight_sdp::{parse_moonlight_sdp, MoonlightStreamProfile, VideoCodec, SS_ENC_CONTROL_V2};
 use crate::rtsp::RtspRequest;
 
@@ -118,6 +119,7 @@ struct StockNegotiation {
     ping_token: String,
     connect_token: NonZeroU32,
     video_prepared: bool,
+    requested_audio: Option<Result<StereoProfile, &'static str>>,
 }
 
 pub struct MoonlightRtspSession {
@@ -149,7 +151,7 @@ impl MoonlightRtspSession {
         connect_token: NonZeroU32,
     ) -> Self {
         let mut session = Self::with_media_ports(session_id, media_ports);
-        session.stock = Some(StockNegotiation { described: false, ping_token, connect_token, video_prepared: false });
+        session.stock = Some(StockNegotiation { described: false, ping_token, connect_token, video_prepared: false, requested_audio: None });
         session
     }
 
@@ -161,6 +163,11 @@ impl MoonlightRtspSession {
         if let Some(stock) = &mut self.stock {
             stock.video_prepared = true;
         }
+    }
+
+    pub(crate) fn stock_audio_profile(&self) -> Result<StereoProfile, &'static str> {
+        self.stock.as_ref().and_then(|stock| stock.requested_audio)
+            .ok_or("no stock audio profile")?
     }
 
     pub(crate) fn stock_control_v2_ready(&self) -> bool {
@@ -370,6 +377,7 @@ impl MoonlightRtspSession {
                 if profile.codec != VideoCodec::H264 || profile.encryption_flags != SS_ENC_CONTROL_V2 {
                     return result(seq, 415, "Unsupported Media Profile", SessionEvent::None, false);
                 }
+                stock.requested_audio = Some(StereoProfile::parse(&request.body));
                 self.stream_profile = Some(profile);
                 self.state = SessionState::Ready;
                 output.event = SessionEvent::Announced;

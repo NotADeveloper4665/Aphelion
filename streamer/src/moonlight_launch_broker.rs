@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 use crate::{
     capture::{CaptureConfig, FrameSource, PipeWireCapture},
     http::HttpRequest,
+    moonlight_audio::{StereoProfile, StockAudioEncoder, StockAudioSender},
     moonlight_control::{ControlEndpoint, EndpointEvent},
     moonlight_control_v2::ControlReceiver,
     moonlight_discovery::{AppId, MoonlightDiscovery},
@@ -39,12 +40,52 @@ pub struct MoonlightLaunchBroker {
     local_ip: IpAddr,
     state: Mutex<BrokerState>,
     video_source: Option<VideoFactory>,
+    audio_source: Option<AudioFactory>,
     stopping: AtomicBool,
 }
 
 type RuntimeError = Box<dyn std::error::Error + Send + Sync>;
 type RuntimeSource = Box<dyn FrameSource + Send>;
 type VideoFactory = Box<dyn Fn(AppId, &MoonlightStreamProfile) -> Result<RuntimeSource, RuntimeError> + Send + Sync>;
+type AudioFactory = Box<dyn Fn(StereoProfile) -> io::Result<PreparedAudio> + Send + Sync>;
+type PcmSource = Box<dyn FnMut() -> io::Result<Vec<i16>> + Send>;
+
+struct PreparedAudio {
+    source: PcmSource,
+    primed: Vec<i16>,
+    encoder: StockAudioEncoder,
+    period: Duration,
+}
+
+pub struct StockAudioSession {
+    source: PcmSource,
+    primed: Option<Vec<i16>>,
+    sender: StockAudioSender,
+    period: Duration,
+    next_frame: Instant,
+    lifecycle: Arc<PlaybackLease>,
+}
+
+impl StockAudioSession {
+    /// Pump on a dedicated audio worker. No default device is ever acquired by
+    /// the broker, and only the validated stock audio peer receives datagrams.
+    pub fn pump_once(&mut self) -> io::Result<Option<usize>> {
+        if self.lifecycle.stopped.load(Ordering::Acquire) { return Ok(None); }
+        let frame = self.primed.take().map_or_else(|| (self.source)(), Ok);
+        let step = frame.and_then(|pcm| {
+            let wait = self.next_frame.saturating_duration_since(Instant::now());
+            if !wait.is_zero() { std::thread::sleep(wait); }
+            if self.lifecycle.stopped.load(Ordering::Acquire) { return Ok(None); }
+            self.next_frame = Instant::now() + self.period;
+            self.sender.send_pcm(&pcm).map(Some)
+        });
+        if step.is_err() { self.lifecycle.stopped.store(true, Ordering::Release); }
+        step
+    }
+}
+impl Drop for StockAudioSession {
+    fn drop(&mut self) { self.lifecycle.stopped.store(true, Ordering::Release); }
+}
 
 #[derive(Default)]
 struct PlaybackLease {
@@ -106,6 +147,7 @@ struct Launch {
     session: MoonlightRtspSession,
     media: LaunchMedia,
     prepared_video: Option<PreparedStockVideo<RuntimeSource>>,
+    prepared_audio: Option<PreparedAudio>,
     play_acknowledged: bool,
     control_authenticated: bool,
     lifecycle: Arc<PlaybackLease>,
@@ -117,7 +159,7 @@ impl Drop for Launch {
 
 struct LaunchMedia {
     video: Option<ReservedUdpPortPair>,
-    audio: ReservedUdpPortPair,
+    audio: Option<ReservedUdpPortPair>,
     control: ControlEndpoint,
     ping_token: [u8; 16],
     video_peer: Option<SocketAddr>,
@@ -135,11 +177,11 @@ impl LaunchMedia {
         for (byte, random) in ping_token.iter_mut().zip(OsRng.sample_iter(Alphanumeric)) {
             *byte = random;
         }
-        Ok(Self { video: Some(video), audio, control, ping_token, video_peer: None, audio_peer: None })
+        Ok(Self { video: Some(video), audio: Some(audio), control, ping_token, video_peer: None, audio_peer: None })
     }
 
     fn ports(&self) -> MoonlightMediaPorts {
-        MoonlightMediaPorts { video: self.video.as_ref().expect("ports assigned before taking video").ports(), audio: self.audio.ports(), control: self.control.ports() }
+        MoonlightMediaPorts { video: self.video.as_ref().expect("ports assigned before taking video").ports(), audio: self.audio.as_ref().expect("ports assigned before taking audio").ports(), control: self.control.ports() }
     }
 
     fn poll_track(&mut self, track: MediaTrack, expected_ip: IpAddr) -> io::Result<Option<SocketAddr>> {
@@ -148,7 +190,10 @@ impl LaunchMedia {
                 let Some(video) = &self.video else { return Ok(None); };
                 (video.rtp_socket(), &mut self.video_peer)
             },
-            MediaTrack::Audio => (self.audio.rtp_socket(), &mut self.audio_peer),
+            MediaTrack::Audio => {
+                let Some(audio) = &self.audio else { return Ok(None); };
+                (audio.rtp_socket(), &mut self.audio_peer)
+            },
             MediaTrack::Control => return Ok(None),
         };
         if peer.is_some() { return Ok(None); }
@@ -211,7 +256,7 @@ impl MoonlightLaunchBroker {
         if local_ip.is_unspecified() || local_ip.is_multicast() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "RTSP requires a concrete unicast address"));
         }
-        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, stopping: AtomicBool::new(false) })
+        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, audio_source: None, stopping: AtomicBool::new(false) })
     }
 
     /// Opt in for one desktop app and a node already authorized by the local UI.
@@ -267,6 +312,27 @@ impl MoonlightLaunchBroker {
                 node_id, width: profile.width, height: profile.height, frames_per_second: profile.frames_per_second,
             }, remote)?;
             Ok(Box::new(source))
+        }));
+        Ok(self)
+    }
+
+    /// Audio is independent of screen sharing permission. An owner must name a
+    /// concrete Pulse/PipeWire source; default aliases are intentionally rejected.
+    #[cfg(target_os = "linux")]
+    pub fn with_pulse_audio(mut self, source: String) -> io::Result<Self> {
+        if source.is_empty() || source.starts_with('-') || source.eq_ignore_ascii_case("default")
+            || source.starts_with('@') || source.chars().any(char::is_control)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose an explicit named Pulse audio source"));
+        }
+        self.audio_source = Some(Box::new(move |profile| {
+            let mut capture = crate::moonlight_audio::PulsePcm::open(&source, profile)?;
+            let primed = capture.next_pcm()?;
+            let encoder = StockAudioEncoder::new(profile).map_err(io::Error::other)?;
+            Ok(PreparedAudio {
+                source: Box::new(move || capture.next_pcm()), primed, encoder,
+                period: Duration::from_millis(profile.duration_ms()),
+            })
         }));
         Ok(self)
     }
@@ -364,7 +430,7 @@ impl MoonlightLaunchBroker {
             state: Arc::new(Mutex::new(Launch {
                 client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener, cipher,
                 session: MoonlightRtspSession::for_stock_client(session_id, media.ports(), ping_token, connect_token),
-                media, prepared_video: None, play_acknowledged: false, control_authenticated: false,
+                media, prepared_video: None, prepared_audio: None, play_acknowledged: false, control_authenticated: false,
                 lifecycle: lifecycle.clone(), expires,
             })),
             lifecycle,
@@ -409,8 +475,19 @@ impl MoonlightLaunchBroker {
                     let profile = launch.session.stream_profile().expect("ANNOUNCE validates profile");
                     match factory(launch.app_id, profile).and_then(|source| PreparedStockVideo::prepare(source, profile)) {
                         Ok(prepared) => {
-                            launch.prepared_video = Some(prepared);
-                            launch.session.mark_stock_video_prepared();
+                            let audio = self.audio_source.as_ref().map(|factory| {
+                                let profile = launch.session.stock_audio_profile()
+                                    .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
+                                factory(profile)
+                            }).transpose();
+                            match audio {
+                                Ok(audio) => {
+                                    launch.prepared_video = Some(prepared);
+                                    launch.prepared_audio = audio;
+                                    launch.session.mark_stock_video_prepared();
+                                }
+                                Err(error) => video_prepare_error = Some(format!("audio preparation: {error}")),
+                            }
                         }
                         Err(error) => video_prepare_error = Some(error.to_string()),
                     }
@@ -531,6 +608,37 @@ impl MoonlightLaunchBroker {
         Ok(None)
     }
 
+    /// Hand the already prepared audio source its exact advertised socket
+    /// after authenticated PLAY/control and the valid audio ping. Video-only
+    /// hosts never return an audio session.
+    pub fn take_ready_audio(&self) -> Result<Option<StockAudioSession>, RuntimeError> {
+        for slot in self.active_launches()? {
+            let mut launch = match slot.try_lock() {
+                Ok(launch) => launch,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(Box::new(lock_error())),
+            };
+            if !launch.lifecycle.live(Instant::now(), launch.expires) || !launch.play_acknowledged
+                || !launch.control_authenticated
+            { continue; }
+            let (Some(peer), Some(_), Some(_)) = (launch.media.audio_peer, &launch.prepared_audio, &launch.media.audio) else { continue; };
+            let prepared = launch.prepared_audio.take().expect("checked audio preparation");
+            let reserved = launch.media.audio.take().expect("checked audio socket");
+            let sender = match StockAudioSender::from_reserved(prepared.encoder, reserved, peer) {
+                Ok(sender) => sender,
+                Err(error) => {
+                    launch.lifecycle.stopped.store(true, Ordering::Release);
+                    return Err(Box::new(error));
+                }
+            };
+            return Ok(Some(StockAudioSession {
+                source: prepared.source, primed: Some(prepared.primed), sender, period: prepared.period,
+                next_frame: Instant::now(), lifecycle: launch.lifecycle.clone(),
+            }));
+        }
+        Ok(None)
+    }
+
     fn active_launches(&self) -> Result<Vec<Arc<Mutex<Launch>>>, RtspConnectionError> {
         let mut state = self.state.lock().map_err(|_| lock_error())?;
         let now = Instant::now();
@@ -627,6 +735,17 @@ mod tests {
                     }
                 }
                 Ok(Box::new(FixtureFrames(profile.width, profile.height, 0)))
+            }));
+            broker.audio_source = Some(Box::new(|profile| {
+                let pcm = move || Ok::<_, io::Error>((0..profile.samples())
+                    .map(|i| (((i as f32) * 0.035).sin() * 4200.0) as i16).collect::<Vec<_>>());
+                let primed = pcm()?;
+                Ok(PreparedAudio {
+                    source: Box::new(pcm),
+                    primed,
+                    encoder: StockAudioEncoder::new(profile).map_err(io::Error::other)?,
+                    period: Duration::from_millis(profile.duration_ms()),
+                })
             }));
         }
         let broker = Arc::new(broker);
@@ -785,6 +904,7 @@ mod tests {
         assert_eq!(startup[0].state, ControlPeerState::StartupAuthenticated);
         assert_eq!(startup[0].client_id, "verified-phone");
         assert!(broker.take_ready_video().unwrap().is_none(), "startup without the ping cannot send");
+        assert!(broker.take_ready_audio().unwrap().is_none(), "startup without the audio ping cannot send");
         let client_udp = (0..128).find_map(|_| {
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             (socket.local_addr().unwrap().port() % 2 == 1).then_some(socket)
@@ -822,11 +942,31 @@ mod tests {
             assert!(len > 32 && sent.packets > 0);
             assert_eq!(bytes[0] >> 6, 2, "RTP version");
             assert!(video.health().sent_frames > 0);
+
+            let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut ping = header(&audio, "X-SS-Ping-Payload: ").as_bytes().to_vec();
+            ping.extend_from_slice(&1_u32.to_be_bytes());
+            receiver.send_to(&ping, (address.ip(), audio_port)).unwrap();
+            let peers = broker.poll_media_peers().unwrap();
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].track, MediaTrack::Audio);
+            let mut audio_worker = broker.take_ready_audio().unwrap().expect("configured audio handoff");
+            assert!(broker.take_ready_audio().unwrap().is_none());
+            assert_eq!(audio_worker.pump_once().unwrap(), Some(1));
+            let mut datagram = [0; 512];
+            let (n, peer) = receiver.recv_from(&mut datagram).unwrap();
+            assert_eq!(peer, SocketAddr::new(address.ip(), audio_port));
+            assert_eq!(&datagram[..2], &[0x80, 97]);
+            let mut opus = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+            assert_eq!(opus.decode(&datagram[12..n], &mut [0; 480], false).unwrap(), 240);
+
             let (teardown, event) = transact(9, "TEARDOWN", "/", &session_header, "");
             assert!(teardown.starts_with("RTSP/1.0 200 OK"));
             assert_eq!(event, Some(SessionEvent::Teardown));
             drop(slot);
             assert_eq!(video.pump_once().unwrap(), None);
+            assert_eq!(audio_worker.pump_once().unwrap(), None);
             assert_eq!(broker.active_app(), None);
             assert!(TcpStream::connect(address).is_err());
             assert!(launch(4).contains("<gamesession>0</gamesession>"));

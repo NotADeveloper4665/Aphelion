@@ -235,7 +235,7 @@ impl FrameSource for PipeWireCapture {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_capture_pipe(stdout: &ChildStdout, deadline: Instant) -> io::Result<()> {
+pub(crate) fn wait_for_capture_pipe(stdout: &ChildStdout, deadline: Instant) -> io::Result<()> {
     use nix::{errno::Errno, poll::{poll, PollFd, PollFlags}};
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
