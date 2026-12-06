@@ -51,10 +51,10 @@ with tempfile.TemporaryDirectory(prefix="aphelion-phrase-") as directory:
             ready = process.stdout.readline()
             ports = re.fullmatch(rb"READY http=127\.0\.0\.1:(\d+) https=127\.0\.0\.1:(\d+)\s*", ready)
             assert ports, "headless phrase host did not start"
-            http, https = map(int, ports.groups())
+            http_port, https_port = map(int, ports.groups())
 
             def call(path, **fields):
-                url = f"http://127.0.0.1:{http}/{path}?{urllib.parse.urlencode(fields)}"
+                url = f"http://127.0.0.1:{http_port}/{path}?{urllib.parse.urlencode(fields)}"
                 try:
                     with urllib.request.urlopen(url, timeout=4) as response:
                         return response.status, ET.fromstring(response.read())
@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix="aphelion-phrase-") as directory:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             ctx.load_cert_chain(client_cert, keyfile)
-            connection = http.client.HTTPSConnection("127.0.0.1", https, timeout=4, context=ctx)
+            connection = http.client.HTTPSConnection("127.0.0.1", https_port, timeout=4, context=ctx)
             connection.connect()
             # Pin against the exact server certificate authenticated by the phrase.
             assert connection.sock.getpeercert(binary_form=True) == ssl.PEM_cert_to_DER_cert(server_pem.decode())
