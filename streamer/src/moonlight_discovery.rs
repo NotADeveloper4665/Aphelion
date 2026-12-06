@@ -5,6 +5,7 @@ use std::{fmt::Write, net::SocketAddr, num::NonZeroU16};
 
 use crate::{
     http::HttpRequest,
+    moonlight_launch_broker::MoonlightLaunchBroker,
     moonlight_pairing_http::{PairingEndpointRequest, PairingEndpointResponse},
     tls_http::{HttpResponse, HttpStatus, PairedTlsHttpListener, TlsHttpError},
 };
@@ -94,6 +95,28 @@ impl MoonlightDiscovery {
         let https_port = NonZeroU16::new(listener.local_addr()?.port())
             .ok_or_else(|| std::io::Error::other("paired listener has no bound port"))?;
         listener.serve_once(|request, _, _| self.route(request, https_port, active_app))
+    }
+
+    /// Opt into Rust launch ingress on a worker that also drives the broker.
+    pub fn serve_with_launch_once(
+        &self,
+        listener: &PairedTlsHttpListener,
+        broker: &MoonlightLaunchBroker,
+        active_app: impl FnOnce() -> Option<AppId>,
+    ) -> Result<SocketAddr, TlsHttpError> {
+        let https_port = NonZeroU16::new(listener.local_addr()?.port())
+            .ok_or_else(|| std::io::Error::other("paired listener has no bound port"))?;
+        listener.serve_once(|request, client, peer| {
+            if request.path == "/launch" {
+                broker.launch(request, client, peer, self)
+            } else {
+                self.route(request, https_port, active_app)
+            }
+        })
+    }
+
+    pub(crate) fn contains_app(&self, id: AppId) -> bool {
+        self.apps.iter().any(|app| app.id == id)
     }
 
     pub(crate) fn public_server_info(&self, request: HttpRequest, https_port: NonZeroU16) -> HttpResponse {

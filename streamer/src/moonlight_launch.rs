@@ -1,6 +1,7 @@
 //! Validates launch-provided Moonlight session keys and creates per-session ciphers.
 //! The caller must authenticate the GameStream launch request before using this module.
-use zeroize::{Zeroize, Zeroizing};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::{
     crypto::{CryptoError, MoonlightVideoCipher},
@@ -37,16 +38,19 @@ impl MoonlightLaunchCrypto {
         if encoded.len() % 2 != 0 || !encoded.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(LaunchCryptoError::InvalidKeyEncoding);
         }
-        let mut decoded = Vec::with_capacity(encoded.len() / 2);
-        for pair in encoded.as_bytes().chunks_exact(2) {
-            decoded.push((hex_nibble(pair[0]).ok_or(LaunchCryptoError::InvalidKeyEncoding)? << 4)
-                | hex_nibble(pair[1]).ok_or(LaunchCryptoError::InvalidKeyEncoding)?);
+        if encoded.len() != 32 {
+            return Err(LaunchCryptoError::InvalidKeyLength(encoded.len() / 2));
         }
-        let key_result: Result<[u8; 16], _> = decoded.as_slice().try_into();
-        let decoded_len = decoded.len();
-        decoded.zeroize();
-        let key = key_result.map_err(|_| LaunchCryptoError::InvalidKeyLength(decoded_len))?;
-        Ok(Self { key: Zeroizing::new(key) })
+        let mut key = Zeroizing::new([0; 16]);
+        for (output, pair) in key.iter_mut().zip(encoded.as_bytes().chunks_exact(2)) {
+            *output = (hex_nibble(pair[0]).ok_or(LaunchCryptoError::InvalidKeyEncoding)? << 4)
+                | hex_nibble(pair[1]).ok_or(LaunchCryptoError::InvalidKeyEncoding)?;
+        }
+        Ok(Self { key })
+    }
+
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        Sha256::digest(self.key.as_ref()).into()
     }
 
     /// Create only the ciphers enabled by launch negotiation, each scoped to this key.
@@ -101,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_and_wrong_length_keys_and_clears_decode_buffer() {
+    fn rejects_malformed_and_wrong_length_keys() {
         assert_eq!(MoonlightLaunchCrypto::from_rikey_hex("xyz").err(), Some(LaunchCryptoError::InvalidKeyEncoding));
         assert_eq!(MoonlightLaunchCrypto::from_rikey_hex("001").err(), Some(LaunchCryptoError::InvalidKeyEncoding));
         assert_eq!(MoonlightLaunchCrypto::from_rikey_hex("0011").err(), Some(LaunchCryptoError::InvalidKeyLength(2)));

@@ -5,10 +5,11 @@
 //! and reports lifecycle events after the response has reached the socket.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
+use std::time::{Duration, Instant};
 
 use crate::moonlight_session::{MoonlightRtspSession, SessionEvent, SessionState};
-use crate::rtsp::{RtspDecoder, RtspError};
+use crate::rtsp::{RtspDecoder, RtspError, RtspRequest};
 use crate::moonlight_rtsp_crypto::{MoonlightRtspCipher, RtspCryptoError, MAX_RTSP_PLAINTEXT_BYTES};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -116,64 +117,136 @@ pub fn serve_encrypted_rtsp_connection_with_session_callback(
     cipher: &mut MoonlightRtspCipher,
     mut on_event: impl FnMut(&SessionEvent, &mut MoonlightRtspSession),
 ) -> Result<Vec<SessionEvent>, RtspConnectionError> {
-    const HEADER_BYTES: usize = 24;
     let mut events = Vec::new();
-    loop {
-        let mut header = [0_u8; HEADER_BYTES];
-        match stream.read(&mut header[..1]) {
-            Ok(0) => {
-                if session.state() != SessionState::AwaitingAnnounce && session.state() != SessionState::Closed {
-                    on_event(&SessionEvent::ControlDisconnected, session);
-                    events.push(SessionEvent::ControlDisconnected);
-                }
-                return Ok(events);
-            }
-            Ok(1) => {}
-            Ok(_) => unreachable!("one-byte read cannot return more than one byte"),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(RtspConnectionError::Io(error)),
-        }
-        stream.read_exact(&mut header[1..]).map_err(|_| RtspConnectionError::TruncatedEncryptedRecord)?;
-        let type_and_length = u32::from_be_bytes(header[..4].try_into().map_err(|_| RtspConnectionError::InvalidEncryptedPayload)?);
-        if type_and_length & 0x8000_0000 == 0 {
-            return Err(RtspConnectionError::Crypto(RtspCryptoError::CleartextFrame));
-        }
-        let payload_len = (type_and_length & 0x7fff_ffff) as usize;
-        if payload_len == 0 {
-            return Err(RtspConnectionError::InvalidEncryptedPayload);
-        }
-        if payload_len > MAX_RTSP_PLAINTEXT_BYTES {
-            return Err(RtspConnectionError::Crypto(RtspCryptoError::PayloadTooLarge));
-        }
-
-        let mut record = Vec::with_capacity(HEADER_BYTES + payload_len);
-        record.extend_from_slice(&header);
-        record.resize(HEADER_BYTES + payload_len, 0);
-        stream.read_exact(&mut record[HEADER_BYTES..])
-            .map_err(|_| RtspConnectionError::TruncatedEncryptedRecord)?;
-        let plaintext = cipher.open_client_record(&record).map_err(RtspConnectionError::Crypto)?;
-
-        let mut decoder = RtspDecoder::default();
-        let mut requests = decoder.push(&plaintext).map_err(RtspConnectionError::Protocol)?;
-        if requests.len() != 1 || decoder.buffered_bytes() != 0 {
-            return Err(RtspConnectionError::InvalidEncryptedPayload);
-        }
-        let request = requests.pop().expect("one complete RTSP request checked");
-        let result = session.handle(request);
-        let encrypted_response = cipher.seal_host_record(&result.response.encode()).map_err(RtspConnectionError::Crypto)?;
-        stream.write_all(&encrypted_response).map_err(RtspConnectionError::Io)?;
-        if !result.replayed && result.event != SessionEvent::None {
-            on_event(&result.event, session);
-            events.push(result.event);
+    while let Some(request) = read_encrypted_rtsp_request(stream, cipher)? {
+        let event = respond_to_encrypted_request(stream, session, cipher, request)?;
+        if let Some(event) = event {
+            on_event(&event, session);
+            events.push(event);
         }
         if session.state() == SessionState::Closed {
             return Ok(events);
         }
     }
+    if session.state() != SessionState::AwaitingAnnounce && session.state() != SessionState::Closed {
+        on_event(&SessionEvent::ControlDisconnected, session);
+        events.push(SessionEvent::ControlDisconnected);
+    }
+    Ok(events)
+}
+
+/// Stock Moonlight TCP opens one connection per RTSP transaction and reads the
+/// response to EOF. The launch owner retains session and cipher state, including
+/// sequence numbers, across those connections. Closing a transaction is not a
+/// session disconnect. The caller must already have checked the socket peer.
+pub(crate) fn serve_encrypted_rtsp_transaction(
+    stream: &mut TcpStream,
+    session: &mut MoonlightRtspSession,
+    cipher: &mut MoonlightRtspCipher,
+    timeout: Duration,
+) -> Result<Option<SessionEvent>, RtspConnectionError> {
+    let deadline = Instant::now() + timeout;
+    let mut socket = TimedSocket { stream, deadline };
+    let request = read_encrypted_rtsp_request(&mut socket, cipher)?
+        .ok_or(RtspConnectionError::TruncatedEncryptedRecord)?;
+    let event = respond_to_encrypted_request(&mut socket, session, cipher, request)?;
+    socket.stream.shutdown(Shutdown::Write).map_err(RtspConnectionError::Io)?;
+    Ok(event)
+}
+
+struct TimedSocket<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl TimedSocket<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "RTSP transaction expired"))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+impl Read for TimedSocket<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(bytes)
+    }
+}
+impl Write for TimedSocket<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn read_encrypted_rtsp_request(
+    input: &mut impl Read,
+    cipher: &mut MoonlightRtspCipher,
+) -> Result<Option<RtspRequest>, RtspConnectionError> {
+    const HEADER_BYTES: usize = 24;
+    let mut header = [0_u8; HEADER_BYTES];
+    loop {
+        match input.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(RtspConnectionError::Io(error)),
+        }
+    }
+    input.read_exact(&mut header[1..]).map_err(encrypted_record_io)?;
+    let type_and_length = u32::from_be_bytes(header[..4].try_into().expect("fixed header"));
+    if type_and_length & 0x8000_0000 == 0 {
+        return Err(RtspConnectionError::Crypto(RtspCryptoError::CleartextFrame));
+    }
+    let payload_len = (type_and_length & 0x7fff_ffff) as usize;
+    if payload_len == 0 {
+        return Err(RtspConnectionError::InvalidEncryptedPayload);
+    }
+    if payload_len > MAX_RTSP_PLAINTEXT_BYTES {
+        return Err(RtspConnectionError::Crypto(RtspCryptoError::PayloadTooLarge));
+    }
+
+    let mut record = Vec::with_capacity(HEADER_BYTES + payload_len);
+    record.extend_from_slice(&header);
+    record.resize(HEADER_BYTES + payload_len, 0);
+    input.read_exact(&mut record[HEADER_BYTES..]).map_err(encrypted_record_io)?;
+    let plaintext = cipher.open_client_record(&record).map_err(RtspConnectionError::Crypto)?;
+    let mut decoder = RtspDecoder::default();
+    let mut requests = decoder.push(&plaintext).map_err(RtspConnectionError::Protocol)?;
+    if requests.len() != 1 || decoder.buffered_bytes() != 0 {
+        return Err(RtspConnectionError::InvalidEncryptedPayload);
+    }
+    Ok(requests.pop())
+}
+
+fn encrypted_record_io(error: io::Error) -> RtspConnectionError {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        RtspConnectionError::TruncatedEncryptedRecord
+    } else {
+        RtspConnectionError::Io(error)
+    }
+}
+
+fn respond_to_encrypted_request(
+    output: &mut impl Write,
+    session: &mut MoonlightRtspSession,
+    cipher: &mut MoonlightRtspCipher,
+    request: RtspRequest,
+) -> Result<Option<SessionEvent>, RtspConnectionError> {
+    let result = session.handle(request);
+    let encrypted_response = cipher.seal_host_record(&result.response.encode()).map_err(RtspConnectionError::Crypto)?;
+    output.write_all(&encrypted_response).map_err(RtspConnectionError::Io)?;
+    Ok((!result.replayed && result.event != SessionEvent::None).then_some(result.event))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{net::TcpListener, thread, time::Duration};
     use aes_gcm::{aead::{Aead, KeyInit}, Aes128Gcm, Nonce};
 
@@ -183,9 +256,9 @@ mod tests {
 
     use super::*;
 
-    fn client_encrypted_record(key: &[u8; 16], sequence: u32, plaintext: &[u8]) -> Vec<u8> {
+    pub(crate) fn client_encrypted_record(key: &[u8; 16], sequence: u32, plaintext: &[u8]) -> Vec<u8> {
         let mut nonce = [0_u8; 12];
-        nonce[..4].copy_from_slice(&sequence.to_be_bytes());
+        nonce[..4].copy_from_slice(&sequence.to_le_bytes());
         nonce[10] = b'C';
         nonce[11] = b'R';
         let cipher = Aes128Gcm::new_from_slice(key).unwrap();
@@ -208,7 +281,7 @@ mod tests {
         record
     }
 
-    fn decrypt_host_record(key: &[u8; 16], record: &[u8]) -> Vec<u8> {
+    pub(crate) fn decrypt_host_record(key: &[u8; 16], record: &[u8]) -> Vec<u8> {
         let sequence = u32::from_be_bytes(record[4..8].try_into().unwrap());
         let mut nonce = [0_u8; 12];
         nonce[..8].copy_from_slice(&(sequence as u64).to_le_bytes());

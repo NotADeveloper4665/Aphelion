@@ -6,6 +6,10 @@
 
 Moonlight Qt sends hex-encoded PEM certificates and three proof parameters without a `phrase` field. Aphelion decodes client certificates to DER for proof and storage, returns hex-encoded PEM to the client, and only confirms `/pair?phrase=pairchallenge` after paired-client TLS authentication. The standalone bootstrap service serves public /serverinfo and the initial proof phases over HTTP, and advertises the actual paired HTTPS port. It is not yet wired into the supervisor worker. These are wire and authentication changes, not a verified real-client pairing claim.
 
+## Authenticated launch transport
+
+An opt-in paired HTTPS route validates the configured application and launch key, reserves a short-lived RTSP port on a configured local address, and returns an encrypted RTSP URL. The worker-facing broker verifies the peer against the paired HTTPS connection and preserves request and nonce state across the separate TCP connections used by stock Moonlight. RTSP encodes the record sequence big-endian on the wire and little-endian in the nonce, as specified by Moonlight's client implementation. At this stage the broker is a library boundary. It does not launch an application or start video; stock Moonlight's DESCRIBE and SETUP ordering, negotiated UDP association, and worker lifecycle integration are still required.
+
 ## Rust-only streaming readiness boundary
 
 `PairedTlsHttpListener` is a separate library entry point for authenticated control requests. It requires a TLS client certificate that exactly matches one persisted pairing record and verifies the handshake signature using Rustls. The handler receives the stored client and socket peer. Each connection requires fresh proof, and the listener rechecks the pairing record before dispatch. The PIN-pairing listener still accepts clients before enrollment. The paired listener has loopback TLS 1.2 and 1.3 coverage for accepted, unknown and missing certificates, and a revoked certificate. A managed GameStream listener still needs to route authenticated launch requests and hand their identity and key material to RTSP.

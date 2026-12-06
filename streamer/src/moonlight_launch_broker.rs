@@ -1,0 +1,310 @@
+//! Authenticated GameStream launch leases and encrypted RTSP/TCP dispatch.
+//! A launch reserves a real listener. The worker drives one bounded transaction
+//! at a time; the same lease owns its session, key and sequence state throughout.
+
+use std::{
+    collections::HashSet,
+    io,
+    net::{IpAddr, SocketAddr, TcpListener},
+    sync::{Arc, Mutex, TryLockError},
+    time::{Duration, Instant},
+};
+
+use crate::{
+    http::HttpRequest,
+    moonlight_discovery::{AppId, MoonlightDiscovery},
+    moonlight_launch::MoonlightLaunchCrypto,
+    moonlight_pairing::PairedClient,
+    moonlight_rtsp_crypto::MoonlightRtspCipher,
+    moonlight_session::{MoonlightRtspSession, SessionEvent, SessionState},
+    rtsp_connection::{serve_encrypted_rtsp_transaction, RtspConnectionError},
+    tls_http::{HttpResponse, HttpStatus},
+};
+
+const LAUNCH_LIFETIME: Duration = Duration::from_secs(30);
+const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_LAUNCHES: usize = 8;
+const MAX_USED_KEYS: usize = 16_384;
+
+pub struct MoonlightLaunchBroker {
+    local_ip: IpAddr,
+    state: Mutex<BrokerState>,
+}
+
+#[derive(Default)]
+struct BrokerState {
+    launches: Vec<Slot>,
+    used_keys: HashSet<[u8; 32]>,
+}
+struct Slot {
+    client_id: String,
+    expires: Instant,
+    state: Arc<Mutex<Launch>>,
+}
+struct Launch {
+    client_id: String,
+    app_id: AppId,
+    key_id: u32,
+    expected_peer: IpAddr,
+    listener: TcpListener,
+    cipher: MoonlightRtspCipher,
+    session: MoonlightRtspSession,
+    expires: Instant,
+}
+
+#[derive(Debug)]
+pub struct LaunchTransaction {
+    pub client_id: String,
+    pub app_id: AppId,
+    pub key_id: u32,
+    pub event: Option<SessionEvent>,
+}
+
+impl MoonlightLaunchBroker {
+    /// Bind per-launch sockets to this concrete, client-reachable local address.
+    /// The advertised URL never trusts request headers or the caller's query.
+    pub fn new(local_ip: IpAddr) -> io::Result<Self> {
+        if local_ip.is_unspecified() || local_ip.is_multicast() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "RTSP requires a concrete unicast address"));
+        }
+        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()) })
+    }
+
+    pub(crate) fn launch(
+        &self, mut request: HttpRequest, client: PairedClient, peer: SocketAddr, discovery: &MoonlightDiscovery,
+    ) -> HttpResponse {
+        let fields = request.query_parameters();
+        let _raw_query = request.query.take().map(zeroize::Zeroizing::new);
+        let Ok(mut fields) = fields else {
+            return launch_failure(HttpStatus::BadRequest, 400);
+        };
+        let Some(app_id) = fields.iter().find(|(name, _)| name == "appid")
+            .and_then(|(_, value)| value.parse::<i32>().ok()).and_then(AppId::new) else {
+            return launch_failure(HttpStatus::BadRequest, 400);
+        };
+        if !discovery.contains_app(app_id) {
+            return launch_failure(HttpStatus::NotFound, 404);
+        }
+        let Some(key_id) = fields.iter().find(|(name, _)| name == "rikeyid")
+            .and_then(|(_, value)| value.parse::<i32>().ok()).map(|id| id as u32) else {
+            return launch_failure(HttpStatus::BadRequest, 400);
+        };
+        let Some(index) = fields.iter().position(|(name, _)| name == "rikey") else {
+            return launch_failure(HttpStatus::BadRequest, 400);
+        };
+        let key = zeroize::Zeroizing::new(std::mem::take(&mut fields[index].1));
+        let Ok(crypto) = MoonlightLaunchCrypto::from_rikey_hex(&key) else {
+            return launch_failure(HttpStatus::BadRequest, 400);
+        };
+        let key_hash = crypto.fingerprint();
+        let Ok(Some(cipher)) = crypto.establish(true, false).map(|ciphers| ciphers.rtsp) else {
+            return launch_failure(HttpStatus::InternalServerError, 500);
+        };
+
+        let Ok(mut state) = self.state.lock() else {
+            return launch_failure(HttpStatus::InternalServerError, 500);
+        };
+        let now = Instant::now();
+        state.launches.retain(|lease| lease.expires > now);
+        if state.used_keys.contains(&key_hash) {
+            return launch_failure(HttpStatus::BadRequest, 400);
+        }
+        if state.launches.len() >= MAX_LAUNCHES || state.launches.iter().any(|slot| slot.client_id == client.client_id()) {
+            return launch_failure(HttpStatus::TooManyRequests, 429);
+        }
+        if state.used_keys.len() >= MAX_USED_KEYS {
+            return launch_failure(HttpStatus::ServiceUnavailable, 503);
+        }
+        let Ok(listener) = TcpListener::bind(SocketAddr::new(self.local_ip, 0)) else {
+            return launch_failure(HttpStatus::ServiceUnavailable, 503);
+        };
+        if listener.set_nonblocking(true).is_err() {
+            return launch_failure(HttpStatus::ServiceUnavailable, 503);
+        }
+        let Ok(address) = listener.local_addr() else {
+            return launch_failure(HttpStatus::ServiceUnavailable, 503);
+        };
+
+        let client_id = client.client_id().to_owned();
+        let expires = now + LAUNCH_LIFETIME;
+        let session_id = format!("{:032x}", rand::random::<u128>());
+        state.used_keys.insert(key_hash);
+        state.launches.push(Slot {
+            client_id: client_id.clone(),
+            expires,
+            state: Arc::new(Mutex::new(Launch {
+                client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener, cipher,
+                session: MoonlightRtspSession::new(session_id), expires,
+            })),
+        });
+        HttpResponse::xml(HttpStatus::Ok, format!(
+            "<root status_code=\"200\"><gamesession>1</gamesession><sessionUrl0>rtspenc://{address}</sessionUrl0></root>"
+        ).into_bytes())
+    }
+
+    /// Nonblocking while idle. For a matching peer, serve exactly one encrypted
+    /// transaction with a hard I/O deadline and retain session state for the next.
+    /// Call from a control worker rather than an async media thread.
+    pub fn poll_rtsp(&self) -> Result<Option<LaunchTransaction>, RtspConnectionError> {
+        let pending: Vec<_> = {
+            let mut state = self.state.lock().map_err(|_| lock_error())?;
+            let now = Instant::now();
+            state.launches.retain(|lease| lease.expires > now);
+            state.launches.iter().map(|slot| slot.state.clone()).collect()
+        };
+        for slot in pending {
+            let mut launch = match slot.try_lock() {
+                Ok(launch) => launch,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(lock_error()),
+            };
+            if launch.expires <= Instant::now() || launch.session.state() == SessionState::Closed {
+                continue;
+            }
+            let (mut stream, peer) = match launch.listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
+                Err(error) => return Err(RtspConnectionError::Io(error)),
+            };
+            if normalize(peer.ip()) != launch.expected_peer {
+                continue;
+            }
+            stream.set_nonblocking(false).map_err(RtspConnectionError::Io)?;
+            let timeout = launch.expires.saturating_duration_since(Instant::now()).min(TRANSACTION_TIMEOUT);
+            let Launch { ref mut session, ref mut cipher, .. } = *launch;
+            let event = serve_encrypted_rtsp_transaction(&mut stream, session, cipher, timeout)?;
+            let info = LaunchTransaction {
+                client_id: launch.client_id.clone(), app_id: launch.app_id,
+                key_id: launch.key_id, event,
+            };
+            let closed = launch.session.state() == SessionState::Closed;
+            drop(launch);
+            if closed {
+                self.state.lock().map_err(|_| lock_error())?.launches
+                    .retain(|candidate| !Arc::ptr_eq(&slot, &candidate.state));
+            }
+            return Ok(Some(info));
+        }
+        Ok(None)
+    }
+}
+
+fn normalize(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn launch_failure(status: HttpStatus, code: u16) -> HttpResponse {
+    HttpResponse::xml(status, format!("<root status_code=\"{code}\"><gamesession>0</gamesession></root>").into_bytes())
+}
+
+fn lock_error() -> RtspConnectionError {
+    RtspConnectionError::Io(io::Error::other("Moonlight launch broker state unavailable"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::{Read, Write}, net::TcpStream, thread};
+
+    use rustls::{
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        ClientConfig, ClientConnection, StreamOwned,
+    };
+
+    use crate::{
+        moonlight_discovery::DiscoveryApp,
+        moonlight_pairing_store::MoonlightPairingStore,
+        rtsp_connection::tests::{client_encrypted_record, decrypt_host_record},
+        tls_http::{tests::TestServerCertVerifier, PairedTlsHttpListener},
+    };
+
+    #[test]
+    fn paired_https_launch_binds_peer_and_preserves_cipher_across_stock_rtsp_connections() {
+        const SERVER_CERT: &[u8] = include_bytes!("../tests/fixtures/server-cert.der");
+        const SERVER_KEY: &[u8] = include_bytes!("../tests/fixtures/server-key.der");
+        const CLIENT_CERT: &[u8] = include_bytes!("../tests/fixtures/client-cert.der");
+        const CLIENT_KEY: &[u8] = include_bytes!("../tests/fixtures/client-key.der");
+        const KEY: [u8; 16] = [0x31; 16];
+
+        struct TestDir(std::path::PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let root = TestDir(std::env::temp_dir().join(format!("aphelion-launch-{:032x}", rand::random::<u128>())));
+        let store = MoonlightPairingStore::open(&root.0).unwrap();
+        store.authorize_client(&PairedClient {
+            client_id: "verified-phone".into(),
+            client_name: "Moonlight".into(),
+            certificate_der: CLIENT_CERT.to_vec(),
+        }).unwrap();
+        let paired = Arc::new(PairedTlsHttpListener::bind("127.0.0.1:0", SERVER_CERT, SERVER_KEY, store).unwrap());
+        let app_id = AppId::new(4).unwrap();
+        let discovery = Arc::new(MoonlightDiscovery::new(17, "Aphelion".into(), vec![
+            DiscoveryApp { id: app_id, title: "Desktop".into() },
+        ]).unwrap());
+        let broker = Arc::new(MoonlightLaunchBroker::new("127.0.0.1".parse().unwrap()).unwrap());
+        let tls_config = Arc::new(ClientConfig::builder().dangerous().with_custom_certificate_verifier(
+            Arc::new(TestServerCertVerifier(CertificateDer::from(SERVER_CERT.to_vec()))),
+        ).with_client_auth_cert(
+            vec![CertificateDer::from(CLIENT_CERT.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(CLIENT_KEY.to_vec())),
+        ).unwrap());
+
+        let launch = |app| {
+            let addr = paired.local_addr().unwrap();
+            let (server, discovery, broker) = (paired.clone(), discovery.clone(), broker.clone());
+            let task = thread::spawn(move || discovery.serve_with_launch_once(&server, &broker, || None).unwrap());
+            let socket = TcpStream::connect(addr).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let conn = ClientConnection::new(tls_config.clone(), ServerName::try_from("localhost").unwrap()).unwrap();
+            let mut client = StreamOwned::new(conn, socket);
+            write!(client, "GET /launch?appid={app}&rikey={}&rikeyid=-2&uniqueid=untrusted HTTP/1.1\r\nHost: ignored.invalid\r\n\r\n", "31".repeat(16)).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            task.join().unwrap();
+            reply
+        };
+        assert!(launch(99).contains("<gamesession>0</gamesession>"));
+        assert!(broker.state.lock().unwrap().launches.is_empty());
+        let reply = launch(4);
+        assert!(reply.contains("<gamesession>1</gamesession>"));
+        let (_, url) = reply.split_once("<sessionUrl0>rtspenc://").unwrap();
+        let (address, _) = url.split_once("</sessionUrl0>").unwrap();
+        let address: SocketAddr = address.parse().unwrap();
+        assert_eq!(address.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert!(launch(4).contains("<gamesession>0</gamesession>"));
+
+        let slot = broker.state.lock().unwrap().launches[0].state.clone();
+        slot.lock().unwrap().expected_peer = "127.0.0.2".parse().unwrap();
+        let foreign = TcpStream::connect(address).unwrap();
+        assert!(broker.poll_rtsp().unwrap().is_none());
+        drop(foreign);
+        slot.lock().unwrap().expected_peer = address.ip();
+
+        for sequence in 1..=2 {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let request = format!("OPTIONS * RTSP/1.0\r\nCSeq: {sequence}\r\n\r\n");
+            client.write_all(&client_encrypted_record(&KEY, sequence, request.as_bytes())).unwrap();
+            let transaction = broker.poll_rtsp().unwrap().expect("queued encrypted request");
+            assert_eq!(transaction.client_id, "verified-phone");
+            assert_eq!(transaction.app_id, app_id);
+            assert_eq!(transaction.key_id, u32::MAX - 1);
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), sequence);
+            let plaintext = String::from_utf8(decrypt_host_record(&KEY, &wire)).unwrap();
+            assert!(plaintext.starts_with("RTSP/1.0 200 OK"));
+            assert!(plaintext.lines().any(|line| line == format!("CSeq: {sequence}")));
+        }
+
+        drop(slot);
+        broker.state.lock().unwrap().launches[0].expires = Instant::now();
+        assert!(broker.poll_rtsp().unwrap().is_none());
+        assert!(TcpStream::connect(address).is_err());
+        assert!(launch(4).contains("<gamesession>0</gamesession>"));
+    }
+}

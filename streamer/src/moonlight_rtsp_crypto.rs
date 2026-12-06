@@ -52,8 +52,9 @@ impl MoonlightRtspCipher {
         if self.last_client_sequence.is_some_and(|last| sequence <= last) {
             return Err(RtspCryptoError::ReplayOrReorderedSequence);
         }
+        // The wire sequence is big-endian; stock Moonlight puts it in the nonce little-endian.
         let mut nonce = [0; 12];
-        nonce[..4].copy_from_slice(&sequence.to_be_bytes());
+        nonce[..4].copy_from_slice(&sequence.to_le_bytes());
         nonce[10] = b'C'; nonce[11] = b'R';
         let mut ciphertext_and_tag = Vec::with_capacity(length + TAG);
         ciphertext_and_tag.extend_from_slice(&record[HEADER..]);
@@ -91,7 +92,7 @@ mod tests {
     use aes_gcm::aead::Aead;
 
     fn client_record(key: &[u8;16], sequence: u32, plain: &[u8]) -> Vec<u8> {
-        let mut nonce=[0;12]; nonce[..4].copy_from_slice(&sequence.to_be_bytes());
+        let mut nonce=[0;12]; nonce[..4].copy_from_slice(&sequence.to_le_bytes());
         nonce[10]=b'C'; nonce[11]=b'R';
         let cipher=Aes128Gcm::new_from_slice(key).unwrap();
         let sealed=cipher.encrypt(Nonce::from_slice(&nonce),plain).unwrap();
