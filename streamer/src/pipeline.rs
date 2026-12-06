@@ -73,6 +73,8 @@ pub(crate) struct PreparedStockVideo<S: FrameSource> {
     config: MoonlightVideoConfig,
     initial_idr: EncodedAccessUnit,
     latest_captured: Instant,
+    bitrate_kbps: u32,
+    fps: u32,
     width: u32,
     height: u32,
 }
@@ -98,13 +100,14 @@ impl<S: FrameSource> PreparedStockVideo<S> {
         let latest_captured = second.received_at;
         let initial_idr = encoder.prime(first, second)?;
         Ok(Self { source, encoder, config: video_config, initial_idr, latest_captured,
-            width: profile.width, height: profile.height })
+            width: profile.width, height: profile.height,
+            bitrate_kbps: profile.bitrate_kbps, fps: profile.frames_per_second })
     }
 
     pub(crate) fn attach(
         self, reserved: ReservedUdpPortPair, peer: SocketAddr,
     ) -> Result<SoftwareVideoPipeline<S>, Box<dyn std::error::Error + Send + Sync>> {
-        let sender = MoonlightUdpSender::bind_for_observed_peer(reserved, peer, self.config)?;
+        let sender = MoonlightUdpSender::bind_for_observed_peer(reserved, peer, self.config, self.bitrate_kbps, self.fps)?;
         let mut pipeline = SoftwareVideoPipeline::new(
             self.source, self.encoder, sender, self.width, self.height, self.width, self.height,
         )?;

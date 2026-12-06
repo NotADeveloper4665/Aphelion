@@ -7,7 +7,7 @@
 //! optionally encrypted. Differential vectors and a real-client pass are still required
 //! before claiming Moonlight interoperability.
 
-use std::{io, net::{IpAddr, SocketAddr, UdpSocket}};
+use std::{io, net::{IpAddr, SocketAddr, UdpSocket}, thread, time::{Duration, Instant}};
 
 use crate::crypto::{CryptoError, MoonlightVideoCipher, MOONLIGHT_VIDEO_PREFIX_BYTES};
 use crate::fec::{FecBlock, FecError};
@@ -161,6 +161,47 @@ impl std::fmt::Display for MoonlightSendError {
 
 impl std::error::Error for MoonlightSendError {}
 
+// This smooths a frame's initial burst. It is not a congestion controller
+// or an enforced link bit rate: large IDRs keep the same delay budget.
+#[derive(Clone, Copy)]
+struct VideoPacing {
+    bitrate_kbps: u32,
+    fps: u32,
+    ip_udp_header_bytes: usize,
+}
+
+struct FramePacing {
+    window_us: u64,
+    wire_bytes: usize,
+    ip_udp_header_bytes: usize,
+}
+
+impl VideoPacing {
+    fn frame(self, packets: &[Vec<u8>]) -> FramePacing {
+        // Account for all packetized payload, including FEC and any encryption,
+        // plus minimum IP/UDP headers. Do not guess link-layer overhead.
+        let wire_bytes: usize = packets.iter().map(|packet| packet.len() + self.ip_udp_header_bytes).sum();
+        let frame_budget_us = (500_000 / u64::from(self.fps)).min(6_000);
+        let wire_time_us = (wire_bytes as u64 * 8_000).div_ceil(u64::from(self.bitrate_kbps));
+        let window_us = if packets.len() > 1 { frame_budget_us.min(wire_time_us) } else { 0 };
+        FramePacing { window_us, wire_bytes, ip_udp_header_bytes: self.ip_udp_header_bytes }
+    }
+}
+
+impl FramePacing {
+    fn due(&self, sent_wire_bytes: usize) -> Duration {
+        const QUANTUM_US: u64 = 250;
+        if self.window_us == 0 || self.wire_bytes == 0 { return Duration::ZERO; }
+        let ideal_us = self.window_us * sent_wire_bytes as u64 / self.wire_bytes as u64;
+        Duration::from_micros(ideal_us / QUANTUM_US * QUANTUM_US)
+    }
+}
+
+fn wait_for_packet(now: Duration, due: Duration) {
+    let delay = due.saturating_sub(now);
+    if !delay.is_zero() { thread::sleep(delay); }
+}
+
 /// UDP delivery for already-negotiated video peer details. RTSP/UDP port negotiation
 /// remains the caller's responsibility; no media is sent over control IPC.
 pub struct MoonlightUdpSender {
@@ -169,6 +210,7 @@ pub struct MoonlightUdpSender {
     destination: SocketAddr,
     packetizer: MoonlightVideoPacketizer,
     cipher: Option<MoonlightVideoCipher>,
+    pacing: Option<VideoPacing>,
 }
 
 impl MoonlightUdpSender {
@@ -178,7 +220,7 @@ impl MoonlightUdpSender {
         config: MoonlightVideoConfig,
         cipher: Option<MoonlightVideoCipher>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Self { socket: UdpSocket::bind(local)?, _rtcp_socket: None, destination, packetizer: MoonlightVideoPacketizer::new(config)?, cipher })
+        Ok(Self { socket: UdpSocket::bind(local)?, _rtcp_socket: None, destination, packetizer: MoonlightVideoPacketizer::new(config)?, cipher, pacing: None })
     }
 
     /// Build a sender using the exact reserved RTP port that the RTSP layer can
@@ -224,6 +266,8 @@ impl MoonlightUdpSender {
         pair: ReservedUdpPortPair,
         destination: SocketAddr,
         config: MoonlightVideoConfig,
+        bitrate_kbps: u32,
+        fps: u32,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if destination.port() == 0 || destination.ip().is_unspecified() || destination.ip().is_multicast() {
             return Err(Box::new(io::Error::new(io::ErrorKind::InvalidInput, "invalid observed video peer")));
@@ -231,7 +275,14 @@ impl MoonlightUdpSender {
         if config.encryption_required {
             return Err(Box::new(MoonlightPacketError::EncryptionRequired));
         }
-        Self::bind_reserved(pair, destination, config, None).map(|(sender, _)| sender)
+        if bitrate_kbps == 0 || fps == 0 {
+            return Err(Box::new(io::Error::new(io::ErrorKind::InvalidInput, "video pacing requires a validated profile")));
+        }
+        let (mut sender, _) = Self::bind_reserved(pair, destination, config, None)?;
+        sender.pacing = Some(VideoPacing {
+            bitrate_kbps, fps, ip_udp_header_bytes: if destination.is_ipv4() { 28 } else { 48 },
+        });
+        Ok(sender)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.socket.local_addr() }
@@ -247,8 +298,16 @@ impl MoonlightUdpSender {
         let packets = self.packetizer.packetize(
             frame_index, timestamp_90khz, idr, processing_latency_tenths_ms, nals, self.cipher.as_mut(),
         ).map_err(MoonlightSendError::Packetize)?;
+        let pacing = self.pacing.map(|pacing| pacing.frame(&packets));
+        let start = Instant::now();
         let mut stats = MoonlightSendStats::default();
         for packet in packets {
+            if let Some(pacing) = &pacing {
+                // Absolute offsets avoid one oversleep compounding on each
+                // packet. Never bank time or queue packets across frames.
+                let sent_wire = stats.bytes + stats.packets * pacing.ip_udp_header_bytes;
+                wait_for_packet(start.elapsed(), pacing.due(sent_wire));
+            }
             let sent = self.socket.send_to(&packet, self.destination).map_err(MoonlightSendError::Io)?;
             if sent != packet.len() { return Err(MoonlightSendError::PartialDatagram { expected: packet.len(), sent }); }
             stats.packets += 1;
@@ -281,17 +340,16 @@ impl MoonlightVideoPacketizer {
             return Err(MoonlightPacketError::EncryptedDatagramTooLarge);
         }
         if self.config.encryption_required && cipher.is_none() { return Err(MoonlightPacketError::EncryptionRequired); }
-        let mut encoded = Vec::new();
+        let mut frame_data_size = FRAME_HEADER_BYTES;
         for nal in nals {
             if nal.is_empty() { return Err(MoonlightPacketError::EmptyNalUnit); }
             let nal_type = nal[0] & 0x1f;
             if nal[0] & 0x80 != 0 || nal_type == 0 || nal_type >= 24 { return Err(MoonlightPacketError::InvalidNalHeader); }
-            encoded.extend_from_slice(&[0, 0, 0, 1]);
-            encoded.extend_from_slice(nal);
+            frame_data_size = frame_data_size.checked_add(4).and_then(|size| size.checked_add(nal.len()))
+                .ok_or(MoonlightPacketError::TooManyBlocks(usize::MAX))?;
         }
 
         let shard_payload_size = self.config.shard_size - MOONLIGHT_PACKET_HEADER_BYTES;
-        let frame_data_size = FRAME_HEADER_BYTES.checked_add(encoded.len()).ok_or(MoonlightPacketError::PacketSizeOutOfRange(self.config.shard_size))?;
         let total_data_shards = frame_data_size.div_ceil(shard_payload_size);
         let max_data_shards = max_data_shards_per_block(self.config.fec_percentage, self.config.minimum_fec_packets as usize)
             .ok_or(MoonlightPacketError::FecBlockTooLarge)?;
@@ -307,7 +365,11 @@ impl MoonlightVideoPacketizer {
         frame_data.push(if idr { 2 } else { 1 });
         frame_data.extend_from_slice(&(last_payload_len as u16).to_le_bytes());
         frame_data.extend_from_slice(&[0, 0]);
-        frame_data.extend_from_slice(&encoded);
+        // The protocol-size check above runs before allocating the frame copy.
+        for nal in nals {
+            frame_data.extend_from_slice(&[0, 0, 0, 1]);
+            frame_data.extend_from_slice(nal);
+        }
 
         let last_block_index = if self.config.multi_fec_supported { (block_count - 1) as u8 } else { 0 };
         let mut packets = Vec::with_capacity(total_data_shards + block_count * self.config.minimum_fec_packets as usize + total_data_shards * self.config.fec_percentage as usize / 100 + 1);
@@ -411,6 +473,63 @@ mod tests {
     use super::*;
 
     fn nv_header(packet: &[u8]) -> &[u8] { &packet[RTP_HEADER_BYTES + 4..MOONLIGHT_PACKET_HEADER_BYTES] }
+
+    #[test]
+    fn video_pacing_is_wire_byte_weighted_quantized_and_bounded_per_frame() {
+        let profile = VideoPacing { bitrate_kbps: 40_000, fps: 60, ip_udp_header_bytes: 28 };
+        let tiny = profile.frame(&[vec![0; 100], vec![0; 150]]);
+        assert_eq!(tiny.due(128), Duration::ZERO, "do not delay a tiny frame");
+        let packets = vec![vec![0; 1172]; 30];
+        let frame = profile.frame(&packets);
+        assert_eq!(frame.wire_bytes, 36_000);
+        assert_eq!(frame.window_us, 6_000);
+        let offsets: Vec<_> = (0..packets.len()).map(|i| frame.due(i * 1200)).collect();
+        assert_eq!(offsets[0], Duration::ZERO);
+        assert_eq!(offsets[15], Duration::from_millis(3));
+        assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(offsets.iter().all(|offset| *offset < Duration::from_millis(6)));
+        assert!(offsets.iter().copied().collect::<std::collections::BTreeSet<_>>().len() <= 24);
+
+        let high_fps = VideoPacing { fps: 240, ..profile }.frame(&packets);
+        assert_eq!(high_fps.window_us, 2083);
+        let higher_bitrate = VideoPacing { bitrate_kbps: 100_000, ..profile }.frame(&packets);
+        assert_eq!(higher_bitrate.window_us, 2880);
+        assert_eq!(profile.frame(&packets).due(0), Duration::ZERO, "no pacing debt passes between frames");
+
+        let mixed = profile.frame(&[vec![0; 1000], vec![0; 4000], vec![0; 15_000]]);
+        assert_eq!(mixed.due(1028), Duration::ZERO);
+        assert!(mixed.due(5056) > mixed.due(1028));
+    }
+
+    #[test]
+    fn paced_stock_sender_delivers_unchanged_datagrams_from_the_reserved_port() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let pair = ReservedUdpPortPair::bind("127.0.0.1".parse().unwrap()).unwrap();
+        let port = pair.ports().rtp();
+        let config = MoonlightVideoConfig {
+            multi_fec_supported: true, fec_percentage: 20, initial_sequence: 65530,
+            ..MoonlightVideoConfig::default()
+        };
+        let mut sender = MoonlightUdpSender::bind_for_observed_peer(
+            pair, receiver.local_addr().unwrap(), config, 35_000, 60,
+        ).unwrap();
+        let mut idr = vec![0x5a; 48_000];
+        idr[0] = 0x65;
+        let mut reference = MoonlightVideoPacketizer::new(config).unwrap();
+        let expected = reference.packetize(1, 900, true, 3, &[&idr], None).unwrap();
+        assert!(expected.len() > 40);
+        assert!(sender.pacing.unwrap().frame(&expected).due(expected[0].len() * 10) > Duration::ZERO);
+        let stats = sender.send_access_unit(1, 900, true, 3, &[&idr]).unwrap();
+        assert_eq!(stats.packets, expected.len());
+        assert_eq!(stats.bytes, expected.iter().map(Vec::len).sum::<usize>());
+        let mut buf = [0u8; 2048];
+        for packet in expected {
+            let (received, source) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(source.port(), port);
+            assert_eq!(&buf[..received], packet);
+        }
+    }
 
     #[test]
     fn emits_moonlight_rtp_extension_frame_metadata_and_short_header() {
