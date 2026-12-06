@@ -51,9 +51,10 @@ mod linux {
     const USAGE: &str = concat!(
         "aphelion-video-host init STATE_DIR CERT.der KEY.pkcs8.der\n",
         "aphelion-video-host probe-nvenc\n",
+        "aphelion-video-host pair-phrase STATE_DIR\n",
         "aphelion-video-host probe-dmabuf-nvenc\n",
-        "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=nvenc]\n",
-        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc]\n",
+        "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=nvenc] [--phrase-pair]\n",
+        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc] [--phrase-pair]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
         "Discovery is off unless --mdns-interface=IFNAME selects the private IPv4 LAN for the bound listeners.\n",
         "Video is the default; audio requires a named source and input requires local portal consent."
@@ -62,6 +63,12 @@ mod linux {
 
     pub fn run() -> Result<(), ErrorBox> {
         let mut args: Vec<_> = std::env::args().skip(1).collect();
+        let count = args.iter().filter(|arg| arg.as_str() == "--phrase-pair").count();
+        if count > 1 || (count == 1 && !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal"))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--phrase-pair is only valid once when serving").into());
+        }
+        let phrase_pairing = count == 1;
+        if phrase_pairing { args.retain(|arg| arg != "--phrase-pair"); }
         let requested: Vec<_> = args.iter().filter_map(|arg| arg.strip_prefix("--encoder=")).collect();
         let video_encoder = match requested.as_slice() {
             [] | ["software"] => H264Backend::Software,
@@ -103,6 +110,11 @@ mod linux {
                 Ok(())
             }
             [cmd] if cmd == "probe-dmabuf-nvenc" => probe_dmabuf_nvenc(),
+            [cmd, state] if cmd == "pair-phrase" => {
+                let phrase = MoonlightPairingStore::open(state)?.headless_pair_phrase()?;
+                println!("{}", phrase.as_str());
+                Ok(())
+            }
             [cmd, state, cert, key] if cmd == "init" => initialize(state.as_ref(), cert.as_ref(), key.as_ref()),
             [cmd, state, ip, http, https, node, tail @ ..] if cmd == "serve" && tail.len() <= 1 => {
                 let ip = ip.parse()?;
@@ -110,7 +122,7 @@ mod linux {
                 check_encoder(video_encoder)?;
                 let remote = tail.first().map(|fd| inherited_portal_remote(fd)).transpose()?;
                 let node = node.parse()?;
-                serve(state.as_ref(), ip, http.parse()?, https.parse()?, stop_flag()?, audio, video_encoder, discovery,
+                serve(state.as_ref(), ip, http.parse()?, https.parse()?, stop_flag()?, audio, video_encoder, phrase_pairing, discovery,
                     move |broker, desktop| match remote {
                         Some(remote) => broker.with_portal_pipewire_remote(desktop, node, remote),
                         None => broker.with_authorized_pipewire(desktop, node),
@@ -120,7 +132,7 @@ mod linux {
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
                 let ip = ip.parse()?;
                 let discovery = mdns_interface.map(|name| Scope::new(name, ip)).transpose()?;
-                serve_portal(state.as_ref(), ip, http.parse()?, https.parse()?, audio, input, video_encoder, discovery)
+                serve_portal(state.as_ref(), ip, http.parse()?, https.parse()?, audio, input, video_encoder, phrase_pairing, discovery)
             }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
         }
@@ -184,7 +196,7 @@ mod linux {
         Ok(())
     }
 
-    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool, video_encoder: H264Backend, mdns_scope: Option<Scope>) -> Result<(), ErrorBox> {
+    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool, video_encoder: H264Backend, phrase_pairing: bool, mdns_scope: Option<Scope>) -> Result<(), ErrorBox> {
         // Fail on an uninitialized host before asking the desktop owner to share.
         if MoonlightPairingStore::open(state)?.load_server_identity()?.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity").into());
@@ -196,7 +208,7 @@ mod linux {
             let grant = runtime.block_on(super::portal::RemoteGrant::authorize(stopping.clone()))
                 .map_err(|error| io::Error::other(format!("desktop input authorization failed: {error}")))?;
             let (node, provider, backend) = (grant.node(), grant.remote_provider(runtime.handle().clone()), grant.input(runtime.handle().clone()));
-            let result = serve(state, ip, http, https, stopping, audio, video_encoder, mdns_scope, move |broker, desktop| {
+            let result = serve(state, ip, http, https, stopping, audio, video_encoder, phrase_pairing, mdns_scope, move |broker, desktop| {
                 broker.with_portal_remote_provider(desktop, node, provider)?.with_approved_desktop_input(backend)
             });
             runtime.block_on(grant.close());
@@ -206,7 +218,7 @@ mod linux {
             .map_err(|error| io::Error::other(format!("desktop authorization failed: {error}")))?;
         let node = grant.node();
         let provider = grant.remote_provider(runtime.handle().clone());
-        let result = serve(state, ip, http, https, stopping, audio, video_encoder, mdns_scope, move |broker, desktop| {
+        let result = serve(state, ip, http, https, stopping, audio, video_encoder, phrase_pairing, mdns_scope, move |broker, desktop| {
             broker.with_portal_remote_provider(desktop, node, provider)
         });
         runtime.block_on(grant.close());
@@ -214,7 +226,7 @@ mod linux {
     }
 
     fn serve(
-        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>, audio: Option<String>, video_encoder: H264Backend, mdns_scope: Option<Scope>,
+        state: &Path, ip: IpAddr, http: u16, https: u16, stopping: Arc<AtomicBool>, audio: Option<String>, video_encoder: H264Backend, phrase_pairing: bool, mdns_scope: Option<Scope>,
         prepare: impl FnOnce(MoonlightLaunchBroker, AppId) -> io::Result<MoonlightLaunchBroker>,
     ) -> Result<(), ErrorBox> {
         if stopping.load(Ordering::Acquire) {
@@ -225,20 +237,24 @@ mod linux {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity"))?;
         let host_id = u128::from_be_bytes(Sha256::digest(&identity.certificate_der)[..16].try_into().unwrap());
         let desktop = AppId::new(1).expect("positive desktop ID");
-        let discovery = Arc::new(MoonlightDiscovery::new(
+        let discovery = MoonlightDiscovery::new(
             host_id, "Aphelion Rust Video".into(), vec![DiscoveryApp { id: desktop,
                 title: if audio.is_some() { "Desktop (stereo audio)" } else { "Desktop (video only)" }.into(),
             }],
-        )?);
+        )?;
+        let discovery = Arc::new(if phrase_pairing { discovery.with_phrase_pairing() } else { discovery });
         let broker = prepare(MoonlightLaunchBroker::new(ip)?.with_video_encoder(video_encoder), desktop)?;
         let broker = Arc::new(match audio { Some(source) => broker.with_pulse_audio(source)?, None => broker });
         let paired = Arc::new(PairedTlsHttpListener::bind(
             SocketAddr::new(ip, https), &identity.certificate_der, identity.private_key_pkcs8_der(),
             MoonlightPairingStore::open(state)?,
         )?);
-        let bootstrap = Arc::new(MoonlightBootstrapService::bind(
+        let bootstrap = MoonlightBootstrapService::bind(
             SocketAddr::new(ip, http), &paired, MoonlightPairingCoordinator::open(store)?,
-        )?);
+        )?;
+        let bootstrap = Arc::new(if phrase_pairing {
+            bootstrap.with_phrase_pairing(MoonlightPairingStore::open(state)?, &identity.certificate_der)?
+        } else { bootstrap });
         paired.set_nonblocking_accept(true)?;
         bootstrap.set_nonblocking_accept(true)?;
         let mut listeners = Vec::new();

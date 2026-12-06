@@ -21,6 +21,8 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Verify opt-in Syzygy phrase proof and authenticated TLS
+        run: timeout --kill-after=5s 75s python3 streamer/tests/phrase_pairing_wire.py
       - name: Check out the pinned Moonlight FEC reference
         uses: actions/checkout@v4
         with:

@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs},
     num::NonZeroU16,
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
@@ -12,6 +12,8 @@ use std::{
 use crate::{
     http::{HttpRequest, HttpRequestDecoder},
     moonlight_discovery::MoonlightDiscovery,
+    moonlight_pairing_store::MoonlightPairingStore,
+    moonlight_phrase_pairing::PhrasePairing,
     moonlight_pairing_coordinator::{
         MoonlightPairingCoordinator, PairingAction, PairingCoordinatorError, PendingPairingSummary,
     },
@@ -23,6 +25,7 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
 struct SharedState {
     pairing: MoonlightPairingCoordinator,
+    phrase_pairing: Option<PhrasePairing>,
     approvals: HashMap<String, ApprovalWaiters>,
     stopping: bool,
 }
@@ -55,10 +58,16 @@ impl MoonlightBootstrapService {
             listener,
             https_port,
             shared: Shared {
-                state: Mutex::new(SharedState { pairing, approvals: HashMap::new(), stopping: false }),
+                state: Mutex::new(SharedState { pairing, phrase_pairing: None, approvals: HashMap::new(), stopping: false }),
                 changed: Condvar::new(),
             },
         })
+    }
+
+    pub fn with_phrase_pairing(mut self, store: MoonlightPairingStore, server_der: &[u8]) -> io::Result<Self> {
+        self.shared.state.get_mut().map_err(|_| io::Error::other("pairing state unavailable"))?
+            .phrase_pairing = Some(PhrasePairing::new(store, server_der)?);
+        Ok(self)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.listener.local_addr() }
@@ -96,7 +105,7 @@ impl MoonlightBootstrapService {
                 Ok(Some(request)) if request.path == "/serverinfo" => {
                     break discovery.public_server_info(request, self.https_port);
                 }
-                Ok(Some(request)) => break self.route(request),
+                Ok(Some(request)) => break self.route(request, peer.ip()),
                 Ok(None) => {}
                 Err(_) => break xml_response(HttpStatus::BadRequest, 400, "invalid GameStream HTTP request"),
             }
@@ -127,18 +136,27 @@ impl MoonlightBootstrapService {
         Ok(())
     }
 
-    fn route(&self, request: HttpRequest) -> HttpResponse {
+    fn route(&self, request: HttpRequest, peer: IpAddr) -> HttpResponse {
         if request.path != "/pair" {
             return xml_response(HttpStatus::NotFound, 404, "unknown endpoint");
         }
         let Some(query) = request.query.as_deref() else {
             return xml_response(HttpStatus::BadRequest, 400, "missing pairing query");
         };
+        let Ok(fields) = request.query_parameters() else {
+            return xml_response(HttpStatus::BadRequest, 400, "invalid pairing query");
+        };
         let action = {
             let Ok(mut state) = self.shared.state.lock() else {
                 return xml_response(HttpStatus::InternalServerError, 500, "pairing state unavailable");
             };
             if state.stopping { return xml_response(HttpStatus::ServiceUnavailable, 503, "host stopping"); }
+            if fields.iter().any(|(key, _)| key == "syzygyphase") {
+                return state.phrase_pairing.as_mut().map_or_else(
+                    || xml_response(HttpStatus::Forbidden, 403, "phrase pairing disabled"),
+                    |pairing| pairing.request(&fields, peer, Instant::now()),
+                );
+            }
             match state.pairing.handle_pair_query(query) {
                 Ok(PairingAction::Response(response)) => {
                     return HttpResponse::xml(http_status(response.status_code), response.xml);

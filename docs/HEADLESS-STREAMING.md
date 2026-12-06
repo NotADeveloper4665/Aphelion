@@ -31,6 +31,28 @@ launcher binds only to Tailscale's IPv4, with no public binding. Routine manual
 restarts keep the separate identity and paired devices in
 `~/.local/state/aphelion-headless`. Enter `stop` in the SSH terminal when done.
 
+## Use the six-word Syzygy Pair option
+
+On Eclipse or Occultation, enable phrase pairing when you start the host:
+
+```sh
+bash scripts/aphelion-headless.sh --tailscale --phrase-pair -- xterm
+```
+
+The launcher prints a separate generated **Aphelion** phrase in an interactive
+terminal. Choose **Syzygy Pair** on the Aphelion host tile and enter those six
+words. It does not read or reuse Syzygy's phrase and does not auto-authorize
+devices on the tailnet. Legacy PIN pairing stays available. The generated phrase
+is kept in the owner-only headless state directory; treat it like a password.
+Read it in a separate local terminal with `aphelion-video-host pair-phrase STATE_DIR`.
+Omitting `--phrase-pair` stops accepting the phrase without removing already
+paired certificates.
+
+Compatibility uses the v2 Syzygy scrypt/HMAC and signed certificate challenge.
+It is not a PAKE: a captured transcript permits offline guessing, so use the
+generated phrase and keep the service on a trusted LAN or encrypted tailnet.
+Never paste the phrase into logs or chat.
+
 ## Stream a separate virtual screen
 
 If `Xvfb`, `xauth`, `xdpyinfo`, and GStreamer `ximagesrc` are already available,

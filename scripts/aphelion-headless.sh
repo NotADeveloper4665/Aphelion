@@ -7,6 +7,7 @@ die() { printf 'aphelion-headless: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
 Usage: bash scripts/aphelion-headless.sh [options] [-- APPLICATION [ARG...]]
+  --phrase-pair         Enable the six-word Syzygy Pair flow with an Aphelion-only phrase.
   --test-pattern        Publish color bars without starting a virtual desktop.
   --tailscale           Bind only to this host's Tailscale IPv4 (default: loopback).
   --state DIRECTORY     Dedicated host identity/state (default: ~/.local/state/aphelion-headless).
@@ -37,11 +38,14 @@ state="${HOME:?}/.local/state/aphelion-headless"
 display=:83 size=1280x720 fps=60 http=48989 https=48984 ip=127.0.0.1
 tailnet=0
 pattern=0
+phrase_pair=0
+pair_flags=()
 app_pid=
 encoder=()
 app=()
 while (($#)); do
     case "$1" in
+        --phrase-pair) phrase_pair=1; pair_flags=(--phrase-pair); shift ;;
         --test-pattern) pattern=1; shift ;;
         --tailscale) tailnet=1; shift ;;
         --nvenc) encoder=(--encoder=nvenc); shift ;;
@@ -208,9 +212,17 @@ else
     printf 'Virtual screen %s (%s at %s FPS). Only the private display will be shared.\n' "$display" "$size" "$fps"
 fi
 if ((tailnet)); then printf 'Add PC in Moonlight: %s:%s\n' "$ip" "$http"; fi
-printf 'When the host prints PAIR ID, enter: approve ID PIN. To exit: stop\n'
+if ((phrase_pair)); then
+    if [[ -t 1 ]]; then
+        printf 'Choose Syzygy Pair in Moonlight and enter this Aphelion phrase:\n'
+        "$host" pair-phrase "$state" 8>&-
+    else
+        printf 'Phrase pairing enabled. Read the secret from an interactive terminal with: %q pair-phrase %q\n' "$host" "$state"
+    fi
+fi
+printf 'Legacy PIN: approve ID PIN when the host prints PAIR ID. To exit: stop\n'
 exec 9<&0
-"$host" serve "$state" "$ip" "$http" "$https" "$node" "${encoder[@]}" <&9 8>&- 9<&- &
+"$host" serve "$state" "$ip" "$http" "$https" "$node" "${encoder[@]}" "${pair_flags[@]}" <&9 8>&- 9<&- &
 host_pid=$!
 exec 9<&-
 pids=("$host_pid" "${pids[@]}")

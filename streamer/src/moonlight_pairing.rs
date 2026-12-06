@@ -364,7 +364,7 @@ fn valid_identity(value: &str, max_bytes: usize) -> bool {
         && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
 }
 
-fn validate_rsa_size(key: &RsaPublicKey) -> Result<(), PairingError> {
+pub(crate) fn validate_rsa_size(key: &RsaPublicKey) -> Result<(), PairingError> {
     let bits = key.n().bits();
     if (MIN_RSA_BITS..=MAX_RSA_BITS).contains(&bits) {
         Ok(())
@@ -373,7 +373,7 @@ fn validate_rsa_size(key: &RsaPublicKey) -> Result<(), PairingError> {
     }
 }
 
-fn parse_certificate(der: &[u8]) -> Result<(RsaPublicKey, Vec<u8>), PairingError> {
+pub(crate) fn parse_certificate(der: &[u8]) -> Result<(RsaPublicKey, Vec<u8>), PairingError> {
     if der.is_empty() || der.len() > MAX_CERTIFICATE_BYTES {
         return Err(PairingError::InvalidCertificate);
     }

@@ -57,6 +57,7 @@ pub struct MoonlightDiscovery {
     host_id: u128,
     hostname: String,
     apps: Vec<DiscoveryApp>,
+    phrase_pairing: bool,
 }
 
 impl MoonlightDiscovery {
@@ -82,7 +83,12 @@ impl MoonlightDiscovery {
                 return Err(DiscoveryConfigError::DuplicateAppId);
             }
         }
-        Ok(Self { host_id, hostname, apps })
+        Ok(Self { host_id, hostname, apps, phrase_pairing: false })
+    }
+
+    pub fn with_phrase_pairing(mut self) -> Self {
+        self.phrase_pairing = true;
+        self
     }
 
     /// Serve the actual discovery routes over the existing paired TLS listener.
@@ -146,6 +152,7 @@ impl MoonlightDiscovery {
         element(xml, "GfeVersion", "3.23.0.74");
         element(xml, "HttpsPort", &https_port.to_string());
         element(xml, "mac", "00:00:00:00:00:00");
+        if self.phrase_pairing { element(xml, "syzygy_phrase_version", "2"); }
         element(xml, "PairStatus", if paired { "1" } else { "0" });
         element(xml, "ServerCodecModeSupport", "1"); // H.264 only.
         let current = active_app.map_or(0, |app| app.0);

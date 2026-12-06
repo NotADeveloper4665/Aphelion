@@ -321,6 +321,7 @@ pub mod moonlight_pairing_store;
 pub mod http;
 pub mod moonlight_pairing_coordinator;
 pub mod tls_http;
+mod moonlight_phrase_pairing;
 pub mod moonlight_bootstrap;
 pub mod moonlight_discovery;
 pub mod moonlight_launch_broker;

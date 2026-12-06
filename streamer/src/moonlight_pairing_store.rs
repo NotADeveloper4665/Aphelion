@@ -109,6 +109,38 @@ impl MoonlightPairingStore {
     }
 
     /// Persist only a certificate returned after the pairing transaction verified proof.
+    /// Read or generate the Aphelion-only secret for opt-in phrase pairing.
+    pub fn headless_pair_phrase(&self) -> Result<Zeroizing<String>, PairingStoreError> {
+        use rand::{rngs::OsRng, Rng};
+        const WORDS: &str = include_str!("phrase_words/english.txt");
+        let path = self.root.join("pairing-phrase");
+        let bytes = match read_private_file(&path, 128)? {
+            Some(bytes) => Zeroizing::new(bytes),
+            None => {
+                let words: Vec<_> = WORDS.lines().collect();
+                let created = Zeroizing::new((0..6).map(|_| words[OsRng.gen_range(0..words.len())]).collect::<Vec<_>>().join(" "));
+                match atomic_write_impl(&path, created.as_bytes(), false) {
+                    Ok(()) => (),
+                    Err(PairingStoreError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e),
+                }
+                Zeroizing::new(read_private_file(&path, 128)?
+                    .ok_or(PairingStoreError::InvalidRecord("pairing phrase not found"))?)
+            }
+        };
+        let phrase = std::str::from_utf8(bytes.as_slice())
+            .map_err(|_| PairingStoreError::InvalidRecord("invalid pairing phrase"))?;
+        let mut n = 0;
+        for word in phrase.split(' ') {
+            if word.is_empty() || word.len() > 9 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+                return Err(PairingStoreError::InvalidRecord("invalid pairing phrase"));
+            }
+            n += 1;
+        }
+        if n != 6 { return Err(PairingStoreError::InvalidRecord("invalid pairing phrase")); }
+        Ok(Zeroizing::new(phrase.to_owned()))
+    }
+
     pub fn authorize_client(&self, client: &PairedClient) -> Result<(), PairingStoreError> {
         validate_identity(&client.client_id)?;
         validate_identity(&client.client_name)?;
@@ -208,13 +240,23 @@ fn read_private_file(path: &Path, maximum: usize) -> Result<Option<Vec<u8>>, Pai
     Ok(Some(bytes))
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PairingStoreError> {
+    atomic_write_impl(path, bytes, true)
+}
+fn atomic_write_impl(path: &Path, bytes: &[u8], replace: bool) -> Result<(), PairingStoreError> {
     let parent = path.parent().ok_or(PairingStoreError::InvalidRecord("record has no parent directory"))?;
     for _ in 0..8 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temporary = parent.join(format!(".aphelion-{}-{sequence}.tmp", std::process::id()));
         match open_private_new(&temporary) {
             Ok(mut file) => {
-                let result = (|| -> io::Result<()> { file.write_all(bytes)?; file.sync_all()?; fs::rename(&temporary, path)?; File::open(parent)?.sync_all()?; Ok(()) })();
+                let result = (|| -> io::Result<()> { file.write_all(bytes)?; file.sync_all()?; if replace {
+                    fs::rename(&temporary, path)?;
+                } else {
+                    // Publish a complete private record without replacing a concurrent winner.
+                    fs::hard_link(&temporary, path)?;
+                    fs::remove_file(&temporary)?;
+                }
+                File::open(parent)?.sync_all()?; Ok(()) })();
                 if result.is_err() { let _ = fs::remove_file(&temporary); }
                 result?;
                 return Ok(());
