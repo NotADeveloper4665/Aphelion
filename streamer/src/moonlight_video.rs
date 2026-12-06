@@ -232,7 +232,7 @@ impl MoonlightUdpSender {
         cipher: Option<MoonlightVideoCipher>,
     ) -> Result<(Self, MediaPortPair), Box<dyn std::error::Error + Send + Sync>> {
         let (ports, socket, rtcp_socket) = pair.into_sockets();
-        let sender = Self { socket, _rtcp_socket: Some(rtcp_socket), destination, packetizer: MoonlightVideoPacketizer::new(config)?, cipher };
+        let sender = Self { socket, _rtcp_socket: Some(rtcp_socket), destination, packetizer: MoonlightVideoPacketizer::new(config)?, cipher, pacing: None };
         Ok((sender, ports))
     }
 
@@ -527,7 +527,7 @@ mod tests {
         for packet in expected {
             let (received, source) = receiver.recv_from(&mut buf).unwrap();
             assert_eq!(source.port(), port);
-            assert_eq!(&buf[..received], packet);
+            assert_eq!(&buf[..received], packet.as_slice());
         }
     }
 
