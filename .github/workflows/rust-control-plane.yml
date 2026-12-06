@@ -50,6 +50,9 @@ jobs:
           cmake --build "$build" -j 2
           APHELION_STOCK_CLIENT="$build/aphelion-stock-client" \
             cargo test -p aphelion-streamer pinned_stock_moonlight_client_receives_actual_h264_and_opus -- --nocapture
+      - name: Supervise the real opt-in native host
+        run: APHELION_TEST_NATIVE_PROCESS=1 cargo test -p aphelion-supervisor --test native_supervisor -- --nocapture
+
       - name: Run supervisor-worker IPC smoke test
         run: ./target/debug/supervisor
       - name: Verify restart after an injected worker crash
@@ -394,6 +397,7 @@ jobs:
           mkdir -p "$bundle/bin"
           install -m 0755 target/release/supervisor "$bundle/bin/supervisor"
           install -m 0755 target/release/syzygy-worker "$bundle/bin/syzygy-worker"
+          install -m 0755 target/release/native-worker "$bundle/bin/native-worker"
           install -m 0755 target/release/aphelion-video-host "$bundle/bin/aphelion-video-host"
           install -m 0644 docs/RUST-VIDEO-RUN.md "$bundle/RUST-VIDEO.md"
           install -m 0755 packaging/aphelion-syzygy "$bundle/bin/aphelion-syzygy"

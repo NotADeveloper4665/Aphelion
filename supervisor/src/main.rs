@@ -1,11 +1,12 @@
 use aphelion_supervisor::{message_identity_matches, missing_required_capabilities, protocol_version_supported, Message, RestartPolicy, SessionRegistry, PROTOCOL_MAJOR, PROTOCOL_MINOR, MAX_MESSAGE_BYTES};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, env, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+use std::{collections::VecDeque, env, io::BufRead, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
 use nix::{sys::signal::{killpg, Signal}, unistd::Pid};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixListener,
     process::{Child, Command},
+    sync::mpsc,
     signal::unix::{signal, SignalKind},
     time::{interval, timeout},
 };
@@ -13,6 +14,7 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const IPC_MESSAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const NATIVE_START_TIMEOUT: Duration = Duration::from_secs(145);
 const HEALTH_RTT_WINDOW_CAPACITY: usize = 120;
 
 #[derive(Debug, Default)]
@@ -84,12 +86,19 @@ async fn main() -> Result<()> {
     let executable = env::current_exe()?;
     let worker_name = match env::var("APHELION_WORKER_KIND").as_deref() {
         Ok("syzygy") => "syzygy-worker",
+        Ok("native") => "native-worker",
         Ok("mock") | Err(_) => "mock-worker",
         Ok(other) => return Err(format!("unsupported APHELION_WORKER_KIND: {other}").into()),
     };
+    let native = worker_name == "native-worker";
+    let native_portal = native && env::var("APHELION_NATIVE_ARGS").ok()
+        .and_then(|args| serde_json::from_str::<Vec<String>>(&args).ok())
+        .is_some_and(|args| args.first().is_some_and(|cmd| cmd == "serve-portal"));
+    let startup = if native { NATIVE_START_TIMEOUT } else { IPC_MESSAGE_TIMEOUT };
+    let mut local = (native && serve).then(local_commands);
     let worker_executable = executable.parent().ok_or("supervisor has no parent directory")?.join(worker_name);
     if !worker_executable.is_file() {
-        return Err(format!("mock worker binary not found at {} (build the whole workspace)", worker_executable.display()).into());
+        return Err(format!("worker binary not found at {} (build the whole workspace)", worker_executable.display()).into());
     }
 
     let policy = RestartPolicy::default();
@@ -109,7 +118,7 @@ async fn main() -> Result<()> {
             command.arg("--crash-on-start");
         }
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(if native { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             // Keep the worker out of the terminal's foreground process group. Ctrl+C
@@ -119,20 +128,31 @@ async fn main() -> Result<()> {
             .spawn()?;
 
         let result = if serve {
-            run_serve(&listener, &mut child, &worker_id, generation).await
+            run_serve(&listener, &mut child, &worker_id, generation, startup, native, &mut local).await
         } else {
-            run_demo(&listener, &mut child, &worker_id, generation).await
+            run_demo(&listener, &mut child, &worker_id, generation, startup).await.map(|_| false)
         };
+        let cancelled = result.as_ref().is_ok_and(|cancelled| *cancelled);
         let graceful_wait = if result.is_ok() {
             Duration::from_secs(2)
         } else {
             Duration::ZERO
         };
-        let status = reap_worker(&mut child, graceful_wait).await?;
+        let status = if native && (cancelled || result.is_err()) {
+            reap_native_group(&mut child).await?
+        } else { reap_worker(&mut child, graceful_wait).await? };
         println!("supervisor: worker generation {generation} exited with {status}");
 
-        if result.is_ok() && status.success() {
+        if cancelled || (result.is_ok() && status.success()) {
             break;
+        }
+
+        if native && (native_portal || result.as_ref().err().is_some_and(|error| {
+            error.downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidInput)
+        })) {
+            // Never reopen a denied or closed desktop grant through automatic restart.
+            return Err(result.err().unwrap_or_else(|| "native portal host stopped; restart it explicitly".into()));
         }
 
         let failure = result.err()
@@ -175,7 +195,12 @@ async fn run_serve(
     child: &mut Child,
     worker_id: &str,
     generation: u64,
-) -> Result<()> {
+    startup: Duration,
+    native: bool,
+    local: &mut Option<mpsc::Receiver<String>>,
+) -> Result<bool> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
     let (stream, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
     println!("supervisor: worker connected; validating handshake");
     let (read, mut write) = stream.into_split();
@@ -207,8 +232,13 @@ async fn run_serve(
     let start = Message::new("request", "host.start", worker_id, generation,
         Some(start_id.clone()), None, json!({}));
     send_message(&mut write, &start).await?;
-    let started = read_correlated_response(&mut reader, worker_id, generation, &start_id, "host.start", &mut sessions).await?;
+    let started = tokio::select! {
+        received = read_correlated_response_within(&mut reader, worker_id, generation, &start_id, "host.start", &mut sessions, startup) => received?,
+        _ = interrupt.recv() => return Ok(true),
+        _ = terminate.recv() => return Ok(true),
+    };
     println!("supervisor: start_host => {}", started.body);
+    ensure_host_started(&started)?;
 
     let mut health_rtt = HealthRttWindow::default();
     let health_id = Uuid::new_v4().to_string();
@@ -218,11 +248,13 @@ async fn run_serve(
     send_message(&mut write, &health).await?;
     let health_result = read_correlated_response(&mut reader, worker_id, generation, &health_id, "worker.health", &mut sessions).await?;
     health_rtt.record(health_started.elapsed());
-    println!("supervisor: host is running; connect with a Moonlight client");
+    if native {
+        println!("supervisor: native listeners ready; active streaming has not been verified");
+    } else {
+        println!("supervisor: host is running; connect with a Moonlight client");
+    }
     println!("supervisor: initial health => {}", health_result.body);
 
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
     let mut health_poll = interval(Duration::from_secs(5));
     health_poll.tick().await;
 
@@ -236,6 +268,19 @@ async fn run_serve(
                 println!("supervisor: received SIGTERM; stopping host");
                 break;
             }
+            command = next_local(local) => {
+                match command.as_deref() {
+                    Some("stop") => break,
+                    Some(line) => {
+                        if let Some(stdin) = child.stdin.as_mut() {
+                            stdin.write_all(line.as_bytes()).await?;
+                            stdin.write_all(b"\n").await?;
+                            stdin.flush().await?;
+                        }
+                    }
+                    None => *local = None,
+                }
+            }
             _ = health_poll.tick() => {
                 let request_id = Uuid::new_v4().to_string();
                 let request = Message::new("request", "worker.health", worker_id, generation,
@@ -247,8 +292,9 @@ async fn run_serve(
                 ).await?;
                 health_rtt.record(health_started.elapsed());
                 println!("supervisor: health => {}", health.body);
+                if native && health.body["process_running"] == false { break; }
             }
-            incoming = read_message(&mut reader) => {
+            incoming = read_message(&mut reader), if !native => {
                 let message = incoming?;
                 validate_identity(&message, worker_id, generation)?;
                 if !protocol_version_supported(&message.protocol) {
@@ -289,7 +335,7 @@ async fn run_serve(
     drop(write);
     drop(reader);
     let _ = child;
-    Ok(())
+    Ok(false)
 }
 
 async fn run_demo(
@@ -297,6 +343,7 @@ async fn run_demo(
     child: &mut Child,
     worker_id: &str,
     generation: u64,
+    startup: Duration,
 ) -> Result<()> {
     let (stream, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
     println!("supervisor: worker connected; validating handshake");
@@ -329,8 +376,9 @@ async fn run_demo(
     let start = Message::new("request", "host.start", worker_id, generation,
         Some(start_id.clone()), None, json!({}));
     send_message(&mut write, &start).await?;
-    let started = read_correlated_response(&mut reader, worker_id, generation, &start_id, "host.start", &mut sessions).await?;
+    let started = read_correlated_response_within(&mut reader, worker_id, generation, &start_id, "host.start", &mut sessions, startup).await?;
     println!("supervisor: start_host => {}", started.body);
+    ensure_host_started(&started)?;
 
     let health_id = Uuid::new_v4().to_string();
     let health = Message::new("request", "worker.health", worker_id, generation,
@@ -367,8 +415,16 @@ async fn read_correlated_response<R: tokio::io::AsyncBufRead + Unpin>(
     message_type: &str,
     sessions: &mut SessionRegistry,
 ) -> Result<Message> {
+    read_correlated_response_within(reader, worker_id, generation, request_id, message_type, sessions, IPC_MESSAGE_TIMEOUT).await
+}
+
+async fn read_correlated_response_within<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R, worker_id: &str, generation: u64, request_id: &str, message_type: &str,
+    sessions: &mut SessionRegistry, window: Duration,
+) -> Result<Message> {
+    let deadline = tokio::time::Instant::now() + window;
     loop {
-        let message = read_message(reader).await?;
+        let message = tokio::time::timeout_at(deadline, read_frame(reader)).await??;
         validate_identity(&message, worker_id, generation)?;
         if !protocol_version_supported(&message.protocol) {
             return Err("worker message protocol version is incompatible".into());
@@ -385,9 +441,13 @@ async fn read_correlated_response<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 async fn read_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<Message> {
+    timeout(IPC_MESSAGE_TIMEOUT, read_frame(reader)).await?
+}
+
+async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<Message> {
     let mut line = Vec::new();
     let mut limited = reader.take((MAX_MESSAGE_BYTES + 1) as u64);
-    let count = timeout(IPC_MESSAGE_TIMEOUT, limited.read_until(b'\n', &mut line)).await??;
+    let count = limited.read_until(b'\n', &mut line).await?;
     if count == 0 { return Err("worker disconnected before replying".into()); }
     if count > MAX_MESSAGE_BYTES { return Err("IPC message exceeds size limit".into()); }
     if !line.ends_with(b"\n") { return Err("truncated IPC message (missing newline delimiter)".into()); }
@@ -421,6 +481,74 @@ fn validate_response(message: &Message, worker_id: &str, generation: u64, reques
     Ok(())
 }
 
+
+fn ensure_host_started(message: &Message) -> Result<()> {
+    if message.body["ok"] == false {
+        let reason = message.body["reason"].as_str().unwrap_or("host startup rejected");
+        let kind = if message.body["retryable"] == false { std::io::ErrorKind::InvalidInput } else { std::io::ErrorKind::Other };
+        return Err(std::io::Error::new(kind, reason).into());
+    }
+    Ok(())
+}
+
+fn local_commands() -> mpsc::Receiver<String> {
+    let (send, recv) = mpsc::channel(8);
+    std::thread::spawn(move || {
+        // An out-of-foreground worker cannot read the terminal (SIGTTIN).
+        // The supervisor relays only owner approval lines through its child pipe.
+        for line in std::io::stdin().lock().lines().map_while(std::result::Result::ok) {
+            let words: Vec<_> = line.split_ascii_whitespace().collect();
+            let valid = match words.as_slice() {
+                ["approve", id, pin] => !id.is_empty() && id.len() <= 128 &&
+                    id.bytes().all(|b| b.is_ascii_hexdigit()) &&
+                    pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit()),
+                ["stop"] => true,
+                _ => false,
+            };
+            if !valid {
+                eprintln!("supervisor: use approve APPROVAL_ID PIN or stop");
+                continue;
+            }
+            let command = words.join(" ");
+            let stop = command == "stop";
+            if send.blocking_send(command).is_err() || stop { break; }
+        }
+    });
+    recv
+}
+
+async fn next_local(local: &mut Option<mpsc::Receiver<String>>) -> Option<String> {
+    match local {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Failure/cancellation only: keep the group ID even after the leader exits.
+async fn reap_native_group(child: &mut Child) -> Result<std::process::ExitStatus> {
+    let Some(pid) = child.id() else { return Ok(child.wait().await?); };
+    let group = Pid::from_raw(pid as i32);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let _ = killpg(group, Signal::SIGTERM);
+    let wait = tokio::time::timeout_at(deadline, child.wait()).await;
+    match wait {
+        Ok(status) => {
+            let status = status?;
+            while killpg(group, None::<Signal>).is_ok() {
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = killpg(group, Signal::SIGKILL);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(status)
+        }
+        Err(_) => {
+            let _ = killpg(group, Signal::SIGKILL);
+            Ok(timeout(Duration::from_secs(2), child.wait()).await??)
+        }
+    }
+}
 
 /// Reap the child on every path. After the requested graceful window, escalate
 /// through SIGTERM and finally SIGKILL with bounded waits.

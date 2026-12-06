@@ -59,6 +59,18 @@ Worker-originated `session.started` and `session.stopped` events update an idemp
 - The mock remains the default; the Syzygy adapter is a Rust process owner around the existing C++ host, not a replacement streaming implementation.
 - No media payload crosses the control socket.
 
+## Opt-in native video host supervision
+
+Build the entire workspace. Set `APHELION_WORKER_KIND=native` and supply `APHELION_NATIVE_ARGS` as the JSON argument array for the sibling `aphelion-video-host` executable. Run `supervisor --serve` in the desktop session. For example:
+
+```sh
+APHELION_WORKER_KIND=native \
+APHELION_NATIVE_ARGS='["serve-portal","/absolute/private/state","HOST_LAN_IP","47989","47984"]' \
+./bin/supervisor --serve
+```
+
+Initialize the native host identity first as described in [the Rust video guide](RUST-VIDEO-RUN.md). With native supervision, enter the local `approve APPROVAL_ID PIN` and `stop` commands in the supervisor's foreground terminal. Ctrl+C or SIGTERM also stops it. The supervisor relays approvals through the local child pipe, so the detached worker never reads the terminal directly. The worker verifies that both reported sockets accept connections before acknowledging start. Its health reports actual process/listener state, not active streaming or synthetic media counters. Portal startup is bounded and a denied or closed grant is not automatically reopened. The Syzygy launcher and its behavior are unchanged.
+
 ## Verification status
 
 GitHub Actions performs a workspace build, IPC envelope and lifecycle unit tests, a normal mock-worker smoke run, a fault-injected restart recovery run, and a Syzygy process-adapter run against a stub executable. The normal smoke run checks handshake, host start, health, host stop, shutdown acknowledgement, and child exit status 0. The restart test requires the first worker to fail during `host.start`, then checks retry logging, generation 2, and successful completion.
