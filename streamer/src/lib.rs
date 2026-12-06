@@ -327,3 +327,4 @@ mod moonlight_control;
 mod moonlight_control_v2;
 mod moonlight_audio;
 mod moonlight_input;
+pub mod desktop_input;

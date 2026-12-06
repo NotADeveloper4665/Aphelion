@@ -91,13 +91,21 @@ fn unavailable_desktop_portal_fails_closed_before_discovery() {
     fs::write(&cert, include_bytes!("fixtures/server-cert.der")).unwrap();
     fs::write(&key, include_bytes!("fixtures/server-key.der")).unwrap();
     assert!(Command::new(BIN).arg("init").args([&state, &cert, &key]).status().unwrap().success());
-    let output = Command::new(BIN).arg("serve-portal").arg(&state)
-        .args(["127.0.0.1", "0", "0"])
-        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", root.0.join("absent.sock").display()))
-        .stdin(Stdio::null()).output().unwrap();
+    for input in [false, true] {
+        let mut command = Command::new(BIN);
+        command.arg("serve-portal").arg(&state).args(["127.0.0.1", "0", "0"]);
+        if input { command.arg("--input"); }
+        let output = command.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", root.0.join("absent.sock").display()))
+            .stdin(Stdio::null()).output().unwrap();
+        assert!(!output.status.success());
+        let expected = if input { "desktop input authorization failed" } else { "desktop authorization failed" };
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("READY"));
+    }
+    let output = Command::new(BIN).arg("serve").arg(&state)
+        .args(["127.0.0.1", "0", "0", "42", "--input"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("desktop authorization failed"));
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("READY"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--input requires the local serve-portal chooser"));
 }
 
 fn pair_request(address: SocketAddr, id: &str) -> TcpStream {

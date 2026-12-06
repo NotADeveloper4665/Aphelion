@@ -1,6 +1,6 @@
 # Run the experimental Linux video host
 
-The Rust host is **opt-in and video by default**. The Syzygy launcher and backend remain unchanged. Hosted checks do not establish compatibility with a real KDE portal or a phone. There is no input or automatic host discovery. Audio is separately opt-in and supports stereo Opus only.
+The Rust host is **opt-in and video by default**. The Syzygy launcher and backend remain unchanged. Hosted checks do not establish compatibility with a real KDE portal or a phone. Automatic host discovery is not supported. Keyboard/pointer and audio are separately opt-in. Audio supports stereo Opus only.
 
 Requirements: a local Linux desktop session with the ScreenCast portal, GStreamer with the PipeWire source plugin, FFmpeg with libx264, and the libopus runtime. Run the host as the desktop user, not with sudo.
 
@@ -21,5 +21,7 @@ Requirements: a local Linux desktop session with the ScreenCast portal, GStreame
 3. Add the bound address manually in Moonlight. The local terminal reports `PAIR APPROVAL_ID`. Enter `approve APPROVAL_ID PIN` there, using the code on the Moonlight client. Never share the PIN or private key in a public channel. Launch the listed **Desktop** app. Its title indicates whether stereo audio was enabled.
 
 Audio is off by default, even after granting screen capture. To opt in, append `--audio-pulse EXACT_SOURCE_NAME` to the serving command. Choose the named source deliberately (for example, a specific output monitor from `pactl list short sources`). That monitor may include audio from applications outside the shared window; this option does not obtain audio permission from the ScreenCast portal. The audio profile is 48 kHz stereo Opus with 5/10/20 ms GameStream packets and 4+2 audio FEC; it does not support surround or audio encryption. Keep the experimental host on a trusted LAN. If the selected source cannot produce PCM or the client requests an unsupported profile, playback is not acknowledged with audio enabled.
+
+Keyboard and relative mouse are off by default. Add `--input` only to `serve-portal` to explicitly request both devices in the local RemoteDesktop chooser along with the monitor/window. The grant can permit controlling the desktop beyond a selected window; approve it only if you trust the paired client. Only one live playing launch controls the desktop. No grant is stored or restored, and there is no global input fallback. Supported inputs are normalized basic keys, relative motion, and standard mouse buttons (not clipboard, touch, gamepads, or absolute pointer). Hosted software checks do not prove your KDE compositor implements the input calls.
 
 Enter `stop` or press Ctrl+C in the host terminal to stop and close the portal session. This experimental host is intended for a trusted LAN; do not expose it directly to the internet.

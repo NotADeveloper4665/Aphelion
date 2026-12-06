@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     capture::{CaptureConfig, FrameSource, PipeWireCapture},
+    desktop_input::{ApprovedDesktopInput, InputDispatcher},
     http::HttpRequest,
     moonlight_audio::{StereoProfile, StockAudioEncoder, StockAudioSender},
     moonlight_control::{ControlEndpoint, EndpointEvent},
@@ -41,6 +42,7 @@ pub struct MoonlightLaunchBroker {
     state: Mutex<BrokerState>,
     video_source: Option<VideoFactory>,
     audio_source: Option<AudioFactory>,
+    input: Option<InputDispatcher>,
     stopping: AtomicBool,
 }
 
@@ -88,12 +90,16 @@ impl Drop for StockAudioSession {
 }
 
 #[derive(Default)]
-struct PlaybackLease {
-    running: AtomicBool,
-    stopped: AtomicBool,
+pub(crate) struct PlaybackLease {
+    pub(crate) running: AtomicBool,
+    pub(crate) stopped: AtomicBool,
 }
 
 impl PlaybackLease {
+    pub(crate) fn can_dispatch_input(&self) -> bool {
+        self.running.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire)
+    }
+
     fn live(&self, now: Instant, expires: Instant) -> bool {
         !self.stopped.load(Ordering::Acquire) && (now < expires || self.running.load(Ordering::Acquire))
     }
@@ -275,7 +281,7 @@ impl MoonlightLaunchBroker {
         if local_ip.is_unspecified() || local_ip.is_multicast() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "RTSP requires a concrete unicast address"));
         }
-        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, audio_source: None, stopping: AtomicBool::new(false) })
+        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, audio_source: None, input: None, stopping: AtomicBool::new(false) })
     }
 
     /// Opt in for one desktop app and a node already authorized by the local UI.
@@ -356,6 +362,13 @@ impl MoonlightLaunchBroker {
         Ok(self)
     }
 
+    /// Attach only a backend tied to a current locally approved RemoteDesktop grant.
+    /// A broker without this capability never forwards desktop input.
+    pub fn with_approved_desktop_input(mut self, backend: impl ApprovedDesktopInput) -> io::Result<Self> {
+        self.input = Some(InputDispatcher::start(backend)?);
+        Ok(self)
+    }
+
     pub fn active_app(&self) -> Option<AppId> {
         let state = self.state.lock().ok()?;
         state.launches.iter().find_map(|slot| {
@@ -371,6 +384,7 @@ impl MoonlightLaunchBroker {
                 slot.close_listener();
             }
         }
+        if let Some(input) = &self.input { input.shutdown(); }
     }
 
     pub(crate) fn launch(
@@ -589,9 +603,15 @@ impl MoonlightLaunchBroker {
                     launch.lifecycle.stopped.store(true, Ordering::Release);
                     (address, ControlPeerState::Disconnected)
                 }
-                // No desktop backend is wired yet. Parsed input stays inside
-                // the encrypted control transport and is never logged or emitted.
-                Some(EndpointEvent::Input(_)) | Some(EndpointEvent::Rejected) | None => continue,
+                Some(EndpointEvent::Input(event)) => {
+                    if launch.control_authenticated && launch.play_acknowledged {
+                        if let Some(input) = &self.input {
+                            input.offer(&launch.lifecycle, event);
+                        }
+                    }
+                    continue;
+                }
+                Some(EndpointEvent::Rejected) | None => continue,
             };
             peers.push(ControlPeer { client_id: launch.client_id.clone(), app_id: launch.app_id, address, state });
         }
@@ -747,7 +767,17 @@ mod tests {
             DiscoveryApp { id: app_id, title: "Desktop".into() },
         ]).unwrap());
         let mut broker = MoonlightLaunchBroker::new("127.0.0.1".parse().unwrap()).unwrap();
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
         if attach_video {
+            struct LocalSink(std::sync::mpsc::Sender<(u16, bool)>);
+            impl ApprovedDesktopInput for LocalSink {
+                fn key(&mut self, code: u16, pressed: bool) -> io::Result<()> {
+                    self.0.send((code, pressed)).map_err(io::Error::other)
+                }
+                fn button(&mut self, _: u16, _: bool) -> io::Result<()> { Ok(()) }
+                fn motion(&mut self, _: i16, _: i16) -> io::Result<()> { Ok(()) }
+            }
+            broker = broker.with_approved_desktop_input(LocalSink(input_tx)).unwrap();
             broker.video_source = Some(Box::new(|_, profile| {
                 struct FixtureFrames(u32, u32, u8);
                 impl FrameSource for FixtureFrames {
@@ -956,6 +986,23 @@ mod tests {
             assert_eq!(video.app_id, app_id);
             assert!(broker.take_ready_video().unwrap().is_none(), "video reservation can only transfer once");
             assert_eq!(broker.active_app(), Some(app_id));
+
+            let input = crate::moonlight_input::tests::stock_input(0x03, &[0, b'W', 0x80, 0, 0, 0]);
+            control_client.connected_peers_mut().next().unwrap().send(
+                crate::moonlight_input::KEYBOARD_CHANNEL,
+                &rusty_enet::Packet::reliable(stock_control_record(&KEY, 4, 0x0206, &input)),
+            ).unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(Instant::now() < until, "the approved live input session did not receive the event");
+                let _ = control_client.service().unwrap();
+                let _ = broker.poll_control_peers().unwrap();
+                if let Ok(event) = input_rx.try_recv() {
+                    assert_eq!(event, (17, true));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
             let sent = (0..10).find_map(|_| match video.pump_once().unwrap() {
                 Some(PipelineStep::Sent { stats, .. }) => Some(stats),
                 Some(PipelineStep::Buffered) => None,
@@ -991,6 +1038,7 @@ mod tests {
             assert_eq!(event, Some(SessionEvent::Teardown));
             assert_eq!(video.pump_once().unwrap(), None);
             assert_eq!(audio_worker.pump_once().unwrap(), None);
+            assert_eq!(input_rx.recv_timeout(Duration::from_secs(3)).unwrap(), (17, false));
             assert_eq!(broker.active_app(), None);
             assert!(slot.lock().unwrap().listener.is_none(), "TEARDOWN closes the owned listener even while a slot reference exists");
             assert!(broker.state.lock().unwrap().launches.is_empty());

@@ -32,7 +32,7 @@ Audio remains disabled unless the owner supplies an exact Pulse-compatible sourc
 
 ## Stock input protocol groundwork
 
-The modern encrypted ENet control path now validates normalized keyboard, relative mouse and standard button messages, including lengths, byte order, reliable channel, startup state and replay. Unmapped keys and unsupported packet types are not translated, and raw wire input is not logged. The broker still discards all input; no desktop action is enabled. The follow-on backend must use a locally approved RemoteDesktop portal session coupled to the selected screen, hold keys/buttons only during the active enrolled launch, and release them on disconnect or portal closure. ScreenCast permission alone is not input permission.
+The modern encrypted ENet control path now validates normalized keyboard, relative mouse and standard button messages, including lengths, byte order, reliable channel, startup state and replay. Unmapped keys and unsupported packet types are not translated, and raw wire input is not logged. The default broker discards all input. Explicit `serve-portal --input` obtains a locally approved RemoteDesktop grant for keyboard/pointer on the same session as the selected ScreenCast source. One live playing launch has input ownership, using bounded off-network-thread portal dispatch; held devices are released on disconnect, teardown or stop, with compositor revocation as the final boundary. No key values are logged and there is no global-input fallback. ScreenCast permission alone is not input permission. Hosted integration verifies typed events and release through an approved-sink fixture, not physical KDE portal notifications.
 
 ## Rust-only streaming readiness boundary
 

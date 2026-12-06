@@ -42,14 +42,20 @@ mod linux {
     const USAGE: &str = concat!(
         "aphelion-video-host init STATE_DIR CERT.der KEY.pkcs8.der\n",
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD]\n",
-        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE]\n",
+        "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
-        "No mDNS or input. Video is the default. Audio requires a named Pulse source."
+        "No mDNS. Video is the default; audio requires a named source and input requires local portal consent."
     );
     const IDLE: Duration = Duration::from_millis(4);
 
     pub fn run() -> Result<(), ErrorBox> {
         let mut args: Vec<_> = std::env::args().skip(1).collect();
+        let input_count = args.iter().filter(|arg| arg.as_str() == "--input").count();
+        if input_count > 1 || (input_count == 1 && args.first().map(String::as_str) != Some("serve-portal")) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--input requires the local serve-portal chooser").into());
+        }
+        let input = input_count == 1;
+        if input { args.retain(|arg| arg != "--input"); }
         let audio = if args.len() >= 2 && args[args.len() - 2] == "--audio-pulse" {
             if !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal")) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--audio-pulse is only valid for serving").into());
@@ -72,7 +78,7 @@ mod linux {
                 )
             }
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
-                serve_portal(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, audio)
+                serve_portal(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, audio, input)
             }
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
         }
@@ -116,13 +122,23 @@ mod linux {
         Ok(stopping)
     }
 
-    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>) -> Result<(), ErrorBox> {
+    fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool) -> Result<(), ErrorBox> {
         // Fail on an uninitialized host before asking the desktop owner to share.
         if MoonlightPairingStore::open(state)?.load_server_identity()?.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity").into());
         }
         let stopping = stop_flag()?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        if input {
+            let grant = runtime.block_on(super::portal::RemoteGrant::authorize(stopping.clone()))
+                .map_err(|error| io::Error::other(format!("desktop input authorization failed: {error}")))?;
+            let (node, provider, backend) = (grant.node(), grant.remote_provider(runtime.handle().clone()), grant.input(runtime.handle().clone()));
+            let result = serve(state, ip, http, https, stopping, audio, move |broker, desktop| {
+                broker.with_portal_remote_provider(desktop, node, provider)?.with_approved_desktop_input(backend)
+            });
+            runtime.block_on(grant.close());
+            return result;
+        }
         let grant = runtime.block_on(super::portal::Grant::authorize(stopping.clone()))
             .map_err(|error| io::Error::other(format!("desktop authorization failed: {error}")))?;
         let node = grant.node();
