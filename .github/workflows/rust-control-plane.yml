@@ -121,11 +121,24 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/aphelion-occultation-pairing"
           mkdir -p "$dir/classes"
-          url="https://repo.maven.apache.org/maven2/org/bouncycastle/bcprov-jdk18on/1.81/bcprov-jdk18on-1.81.jar"
-          checksum="$(curl -fsS --retry 5 --retry-max-time 60 "$url.sha1" | awk '{print $1}')"
-          [[ "$checksum" =~ ^[[:xdigit:]]{40}$ ]]
-          curl -fsS --retry 5 --retry-max-time 60 "$url" -o "$dir/bcprov.jar"
-          printf '%s  %s\n' "$checksum" "$dir/bcprov.jar" | sha1sum --check --status
+          artifact="org/bouncycastle/bcprov-jdk18on/1.81/bcprov-jdk18on-1.81.jar"
+          downloaded=false
+          for base in https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+            url="$base/$artifact"
+            if ! checksum="$(curl -fsSL --retry 1 --connect-timeout 8 --max-time 25 "$url.sha1" | awk '{print $1}')" ||
+               [[ ! "$checksum" =~ ^[[:xdigit:]]{40}$ ]] ||
+               ! curl -fsSL --retry 1 --connect-timeout 8 --max-time 25 "$url" -o "$dir/bcprov.jar.part"; then
+              echo "Bouncy Castle download unavailable at $base"
+              rm -f "$dir/bcprov.jar.part"
+              continue
+            fi
+            # A mismatched artifact fails closed; only an unavailable source may fall back.
+            printf '%s  %s\n' "$checksum" "$dir/bcprov.jar.part" | sha1sum --check --status
+            mv "$dir/bcprov.jar.part" "$dir/bcprov.jar"
+            downloaded=true
+            break
+          done
+          [[ "$downloaded" == true ]]
           javac -cp "$dir/bcprov.jar" -d "$dir/classes" \
             _occultation_pairing/app/src/main/java/com/limelight/nvstream/http/SyzygyPairing.java \
             streamer/tests/OccultationPhraseProof.java
