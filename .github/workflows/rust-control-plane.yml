@@ -20,6 +20,26 @@ jobs:
         run: cargo build --workspace 
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Check out the pinned Moonlight FEC reference
+        uses: actions/checkout@v4
+        with:
+          repository: moonlight-stream/moonlight-common-c
+          ref: f007641bd148a0d2f3b611178f4f606facb9156b
+          submodules: recursive
+          persist-credentials: false
+          path: _moonlight_reference
+
+      - name: Compare video packets with Moonlight NanoRS
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$GITHUB_WORKSPACE/_moonlight_reference/nanors"
+          native="$RUNNER_TEMP/aphelion-nanors-reference"
+          cc -std=gnu11 -O2 -I"$ref" -I"$ref/deps" -I"$ref/deps/obl" \
+            streamer/tests/nanors_reference.c "$ref/rs.c" \
+            "$ref/deps/obl/oblas_common.c" "$ref/deps/obl/oblas_lite.c" -o "$native"
+          APHELION_NANORS_REFERENCE="$native" cargo test -p aphelion-streamer --test moonlight_wire_reference
       - name: Run supervisor-worker IPC smoke test
         run: ./target/debug/supervisor
       - name: Verify restart after an injected worker crash

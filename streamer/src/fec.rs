@@ -4,7 +4,7 @@
 //! metadata are a separate adapter stage; callers must not send these shards
 //! without that metadata and the negotiated per-client transport.
 
-use reed_solomon_erasure::galois_8::ReedSolomon;
+use reed_solomon_erasure::galois_8::{div, mul_slice_xor, ReedSolomon};
 
 pub const MAX_SHARDS_PER_BLOCK: usize = 255;
 
@@ -45,6 +45,21 @@ pub struct FecBlock {
 }
 
 impl FecBlock {
+    /// Build a systematic NanoRS-compatible Cauchy block for the Moonlight
+    /// video wire. Do not substitute an arbitrary Reed-Solomon generator matrix.
+    pub(crate) fn encode_moonlight(payload: &[u8], shard_size: usize, parity_count: usize) -> Result<Self, FecError> {
+        let mut block = Self::allocate(payload, shard_size, 0, parity_count)?;
+        let (data, parity) = block.shards.split_at_mut(block.data_shards);
+        let parity_count = parity.len();
+        for (row, output) in parity.iter_mut().enumerate() {
+            for (column, input) in data.iter().enumerate() {
+                let coefficient = div(1, ((parity_count + column) ^ row) as u8);
+                mul_slice_xor(coefficient, input, output);
+            }
+        }
+        Ok(block)
+    }
+
     /// Encode one bounded block. The payload must already include the media
     /// and per-packet protocol headers covered by FEC. Encryption is applied
     /// to the resulting individual shards by the caller.
@@ -53,6 +68,17 @@ impl FecBlock {
         shard_size: usize,
         fec_percent: u8,
         minimum_parity_shards: usize,
+    ) -> Result<Self, FecError> {
+        let mut block = Self::allocate(payload, shard_size, fec_percent, minimum_parity_shards)?;
+        if block.parity_shards > 0 {
+            let codec = ReedSolomon::new(block.data_shards, block.parity_shards).map_err(|_| FecError::InvalidParameters)?;
+            codec.encode(&mut block.shards).map_err(|_| FecError::EncodeFailed)?;
+        }
+        Ok(block)
+    }
+
+    fn allocate(
+        payload: &[u8], shard_size: usize, fec_percent: u8, minimum_parity_shards: usize,
     ) -> Result<Self, FecError> {
         if payload.is_empty() { return Err(FecError::EmptyPayload); }
         if shard_size == 0 { return Err(FecError::ZeroShardSize); }
@@ -76,10 +102,6 @@ impl FecBlock {
         }
         shards.extend((0..parity_shards).map(|_| vec![0_u8; shard_size]));
 
-        if parity_shards > 0 {
-            let codec = ReedSolomon::new(data_shards, parity_shards).map_err(|_| FecError::InvalidParameters)?;
-            codec.encode(&mut shards).map_err(|_| FecError::EncodeFailed)?;
-        }
         Ok(Self { original_payload_len: payload.len(), data_shards, parity_shards, shards })
     }
 }

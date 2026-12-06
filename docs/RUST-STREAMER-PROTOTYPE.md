@@ -22,6 +22,10 @@ For already-authorized capture, the lower-level mode still exists:
 
 The hosted process test verifies live discovery during a held PIN request, local approval, and shutdown. The separate Rust loopback test exercises real encoded video. No physical KDE portal or Moonlight client, audio, input, automatic discovery, or RTSP/UDP behavior beyond the tested software boundary is claimed.
 
+## Video packet compatibility
+
+The stock video sender uses the negotiated SDP packet size plus the fixed 16-byte RTP/extension area, starts at frame 1, and maintains a separate 24-bit stream packet index across 16-bit RTP wrap. Multi-block metadata and minimum parity now describe the exact count that Moonlight derives. Parity uses the NanoRS Cauchy matrix with finalized RTP/FEC metadata outside the protected source header fields. CI builds the NanoRS submodule from pinned Moonlight common C commit `f007641bd148a0d2f3b611178f4f606facb9156b`, compares parity for single and multiple blocks, and repairs a missing data shard with that independent decoder. This does not constitute real Moonlight decoder, capture hardware, or complete protocol acceptance.
+
 ## Rust-only streaming readiness boundary
 
 `PairedTlsHttpListener` is a separate library entry point for authenticated control requests. It requires a TLS client certificate that exactly matches one persisted pairing record and verifies the handshake signature using Rustls. The handler receives the stored client and socket peer. Each connection requires fresh proof, and the listener rechecks the pairing record before dispatch. The PIN-pairing listener still accepts clients before enrollment. The paired listener has loopback TLS 1.2 and 1.3 coverage for accepted, unknown and missing certificates, and a revoked certificate. A managed GameStream listener still needs to route authenticated launch requests and hand their identity and key material to RTSP.

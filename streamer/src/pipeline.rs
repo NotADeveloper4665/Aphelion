@@ -83,10 +83,11 @@ impl<S: FrameSource> PreparedStockVideo<S> {
         if profile.codec != VideoCodec::H264 || profile.video_encryption_enabled() {
             return Err(Box::new(PipelineError::SessionNotReady("stock runtime supports unencrypted H.264 video only")));
         }
+        // Our advertised 7.1.431 profile selects multi-block FEC in stock Moonlight.
         let video_config = MoonlightVideoConfig {
-            shard_size: profile.packet_size as usize,
+            fec_percentage: 20,
             ..MoonlightVideoConfig::default()
-        }.apply_session_profile(profile, false)?;
+        }.apply_session_profile(profile, true)?;
         let encoder = FfmpegH264Encoder::spawn(EncoderConfig {
             width: profile.width, height: profile.height,
             frames_per_second: profile.frames_per_second, bitrate_kbps: profile.bitrate_kbps,
@@ -171,7 +172,6 @@ impl<S: FrameSource> SoftwareVideoPipeline<S> {
             return Err(Box::new(crate::moonlight_video::MoonlightPacketError::UnsupportedCodec));
         }
         let video_config = MoonlightVideoConfig {
-            shard_size: profile.packet_size as usize,
             ..MoonlightVideoConfig::default()
         };
         // Validate negotiated encryption, FEC, and port ownership before spawning FFmpeg.
@@ -228,7 +228,7 @@ impl<S: FrameSource> SoftwareVideoPipeline<S> {
         }
         Ok(Self {
             source, first_frame: None, encoder, sender, stream_epoch: Instant::now(),
-            submitted_frames: 0, next_frame_index: 0,
+            submitted_frames: 0, next_frame_index: 1,
             health: PipelineHealth::default(), latest_frame_received_at: None,
         })
     }
@@ -433,7 +433,7 @@ mod tests {
 
         let mut packet = [0; 1400];
         let (bytes, _) = receiver.recv_from(&mut packet).unwrap();
-        assert_eq!(bytes, 1200 + crate::crypto::MOONLIGHT_VIDEO_PREFIX_BYTES);
+        assert_eq!(bytes, 1216 + crate::crypto::MOONLIGHT_VIDEO_PREFIX_BYTES);
         assert_eq!(packet[11], b'V', "negotiated video encryption must protect every sent shard");
 
         // A minimal client-side protocol simulator opens the actual UDP datagram with
@@ -442,10 +442,10 @@ mod tests {
         let mut sealed = packet[32..bytes].to_vec();
         sealed.extend_from_slice(&packet[16..32]);
         let plaintext = client_cipher.decrypt(Nonce::from_slice(&packet[..12]), sealed.as_ref()).unwrap();
-        assert_eq!(plaintext.len(), 1200);
+        assert_eq!(plaintext.len(), 1216);
         assert_eq!(&plaintext[..2], &[0x90, 96]);
         assert_eq!(&plaintext[16..20], &[0, 0, 0, 0]); // Initial stream packet index.
-        assert_eq!(&plaintext[20..24], &0_u32.to_le_bytes()); // First frame index.
+        assert_eq!(&plaintext[20..24], &1_u32.to_le_bytes()); // Stock receiver starts at frame 1.
         let nv_header_start = 16;
         let fec_info = u32::from_le_bytes(
             plaintext[nv_header_start + 12..nv_header_start + 16].try_into().unwrap(),

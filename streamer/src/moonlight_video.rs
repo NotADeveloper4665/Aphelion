@@ -15,6 +15,7 @@ use crate::moonlight_sdp::{MoonlightStreamProfile, VideoCodec};
 use crate::moonlight_session::MediaPortPair;
 
 const RTP_HEADER_BYTES: usize = 12;
+const MAX_RTP_HEADER_BYTES: usize = RTP_HEADER_BYTES + 4;
 const MOONLIGHT_PACKET_HEADER_BYTES: usize = 32;
 const FRAME_HEADER_BYTES: usize = 8;
 const MAX_DATA_SHARDS_PER_BLOCK: usize = 255;
@@ -87,6 +88,8 @@ impl MoonlightVideoConfig {
     /// confirmed multi-FEC support from the negotiated client capabilities.
     pub fn apply_session_profile(mut self, profile: &MoonlightStreamProfile, multi_fec_supported: bool) -> Result<Self, MoonlightPacketError> {
         if profile.codec != VideoCodec::H264 { return Err(MoonlightPacketError::UnsupportedCodec); }
+        // SDP packetSize excludes the fixed RTP header and Moonlight extension.
+        self.shard_size = profile.packet_size as usize + MAX_RTP_HEADER_BYTES;
         self.minimum_fec_packets = u8::try_from(profile.minimum_fec_packets).map_err(|_| MoonlightPacketError::FecBlockTooLarge)?;
         self.encryption_required = profile.video_encryption_enabled();
         self.multi_fec_supported = multi_fec_supported;
@@ -100,7 +103,7 @@ impl MoonlightVideoConfig {
 /// Do not enable the plaintext mode on a real authenticated Moonlight network session.
 pub struct MoonlightVideoPacketizer {
     config: MoonlightVideoConfig,
-    next_sequence: u16,
+    next_packet_index: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -257,11 +260,11 @@ impl MoonlightUdpSender {
 
 impl MoonlightVideoPacketizer {
     pub fn new(config: MoonlightVideoConfig) -> Result<Self, MoonlightPacketError> {
-        if !(MOONLIGHT_PACKET_HEADER_BYTES + 1..=MAX_DATAGRAM_BYTES).contains(&config.shard_size) {
+        if !(MOONLIGHT_PACKET_HEADER_BYTES + FRAME_HEADER_BYTES..=MAX_DATAGRAM_BYTES).contains(&config.shard_size) {
             return Err(MoonlightPacketError::PacketSizeOutOfRange(config.shard_size));
         }
         if config.fec_percentage > 100 { return Err(MoonlightPacketError::InvalidFecPercentage(config.fec_percentage)); }
-        Ok(Self { next_sequence: config.initial_sequence, config })
+        Ok(Self { next_packet_index: u32::from(config.initial_sequence), config })
     }
 
     pub fn packetize(
@@ -309,7 +312,7 @@ impl MoonlightVideoPacketizer {
         let last_block_index = if self.config.multi_fec_supported { (block_count - 1) as u8 } else { 0 };
         let mut packets = Vec::with_capacity(total_data_shards + block_count * self.config.minimum_fec_packets as usize + total_data_shards * self.config.fec_percentage as usize / 100 + 1);
         let mut frame_offset = 0;
-        let mut low_sequence = self.next_sequence;
+        let mut low_index = self.next_packet_index;
         for block_index in 0..block_count {
             let blocks_remaining = block_count - block_index;
             let remaining_data_shards = (frame_data.len() - frame_offset).div_ceil(shard_payload_size);
@@ -318,18 +321,10 @@ impl MoonlightVideoPacketizer {
             let mut block_payload = Vec::with_capacity(block_shards * self.config.shard_size);
             for shard_index in 0..block_shards {
                 let mut plaintext = vec![0; self.config.shard_size];
-                let sequence = low_sequence.wrapping_add(shard_index as u16);
-
-                // RTP fixed header and the four-byte Moonlight extension prefix.
-                plaintext[0] = 0x90; // RTP v2 + extension.
-                plaintext[1] = 96; // Dynamic RTP payload type used by this adapter.
-                plaintext[2..4].copy_from_slice(&sequence.to_be_bytes());
-                plaintext[4..8].copy_from_slice(&timestamp_90khz.to_be_bytes());
-                plaintext[8..12].copy_from_slice(&self.config.ssrc.to_be_bytes());
-
-                // NV_VIDEO_PACKET is packed and its 32-bit members are little-endian.
-                let nv = RTP_HEADER_BYTES + 4;
-                let stream_packet_index = (sequence as u32) << 8;
+                // RTP and fecInfo stay zero during parity encoding, as in
+                // the reference host. The receiver rebuilds those fields.
+                let nv = MAX_RTP_HEADER_BYTES;
+                let stream_packet_index = low_index.wrapping_add(shard_index as u32) << 8;
                 plaintext[nv..nv + 4].copy_from_slice(&stream_packet_index.to_le_bytes());
                 plaintext[nv + 4..nv + 8].copy_from_slice(&frame_index.to_le_bytes());
                 let mut flags = 0x01; // FLAG_CONTAINS_PIC_DATA
@@ -347,24 +342,26 @@ impl MoonlightVideoPacketizer {
                 block_payload.extend_from_slice(&plaintext);
             }
 
-            let fec = FecBlock::encode(&block_payload, self.config.shard_size, self.config.fec_percentage, self.config.minimum_fec_packets as usize)
+            let (parity_count, wire_percentage) = fec_plan(
+                block_shards, self.config.fec_percentage, self.config.minimum_fec_packets as usize,
+            ).ok_or(MoonlightPacketError::FecBlockTooLarge)?;
+            let fec = FecBlock::encode_moonlight(&block_payload, self.config.shard_size, parity_count)
                 .map_err(map_fec_error)?;
             if fec.data_shards > max_data_shards { return Err(MoonlightPacketError::FecBlockTooLarge); }
             for (shard_index, mut shard) in fec.shards.into_iter().enumerate() {
-                let sequence = low_sequence.wrapping_add(shard_index as u16);
+                let sequence = low_index.wrapping_add(shard_index as u32) as u16;
                 shard[0] = 0x90;
                 shard[1] = 96;
                 shard[2..4].copy_from_slice(&sequence.to_be_bytes());
                 shard[4..8].copy_from_slice(&timestamp_90khz.to_be_bytes());
                 shard[8..12].copy_from_slice(&self.config.ssrc.to_be_bytes());
 
-                let nv = RTP_HEADER_BYTES + 4;
+                let nv = MAX_RTP_HEADER_BYTES;
                 shard[nv + 4..nv + 8].copy_from_slice(&frame_index.to_le_bytes());
-                shard[nv + 10] = 0x10;
                 shard[nv + 11] = ((block_index as u8) << 4) | (last_block_index << 6);
                 let fec_info = ((shard_index as u32) << 12)
                     | ((fec.data_shards as u32) << 22)
-                    | ((self.config.fec_percentage as u32) << 4);
+                    | ((wire_percentage as u32) << 4);
                 shard[nv + 12..nv + 16].copy_from_slice(&fec_info.to_le_bytes());
 
                 let datagram = if let Some(video_cipher) = cipher.as_deref_mut() {
@@ -374,9 +371,9 @@ impl MoonlightVideoPacketizer {
                 } else { shard };
                 packets.push(datagram);
             }
-            low_sequence = low_sequence.wrapping_add((fec.data_shards + fec.parity_shards) as u16);
+            low_index = low_index.wrapping_add((fec.data_shards + fec.parity_shards) as u32);
         }
-        self.next_sequence = low_sequence;
+        self.next_packet_index = low_index;
         debug_assert_eq!(frame_offset, frame_data.len());
         Ok(packets)
     }
@@ -384,10 +381,27 @@ impl MoonlightVideoPacketizer {
 
 fn max_data_shards_per_block(fec_percentage: u8, minimum_parity_shards: usize) -> Option<usize> {
     (1..=MAX_DATA_SHARDS_PER_BLOCK).rev().find(|data| {
-        let data = *data;
-        let percentage_parity = (data * fec_percentage as usize).div_ceil(100);
-        data + percentage_parity.max(minimum_parity_shards) <= MAX_DATA_SHARDS_PER_BLOCK
+        fec_plan(*data, fec_percentage, minimum_parity_shards).is_some()
     })
+}
+
+// Moonlight derives parity from the advertised percentage with ceil(D * F / 100).
+// If a minimum raises FEC, choose a representable wire percentage and encode
+// exactly what the client will infer, instead of emitting invisible parity.
+fn fec_plan(data: usize, percent: u8, minimum: usize) -> Option<(usize, u8)> {
+    if data == 0 || data > MAX_DATA_SHARDS_PER_BLOCK || minimum >= MAX_DATA_SHARDS_PER_BLOCK {
+        return None;
+    }
+    let requested_parity = (data * percent as usize).div_ceil(100);
+    let wire = if requested_parity >= minimum {
+        percent as usize
+    } else {
+        let floor_percentage = minimum * 100 / data;
+        if (data * floor_percentage).div_ceil(100) >= minimum { floor_percentage } else { floor_percentage + 1 }
+    };
+    let wire = u8::try_from(wire).ok()?;
+    let parity = (data * wire as usize).div_ceil(100);
+    (data + parity <= MAX_DATA_SHARDS_PER_BLOCK).then_some((parity, wire))
 }
 
 fn map_fec_error(_error: FecError) -> MoonlightPacketError { MoonlightPacketError::FecBlockTooLarge }
@@ -505,6 +519,8 @@ mod tests {
         assert_eq!((data_info >> 22) & 0x3ff, 1);
         assert_eq!((parity_info >> 22) & 0x3ff, 1);
         assert_eq!((parity_info >> 12) & 0x3ff, 1);
+        assert_eq!((data_info >> 4) & 0xff, 100);
+        assert_eq!((parity_info >> 4) & 0xff, 100);
     }
 
     #[test]
@@ -535,7 +551,7 @@ mod tests {
         let mut packet = [0_u8; 2048];
         let (length, source) = receiver.0.recv_from(&mut packet).unwrap();
         assert_eq!(source.port(), advertised.rtp());
-        assert_eq!(length, 1200);
+        assert_eq!(length, 1216);
     }
 
     #[test]
@@ -579,13 +595,13 @@ mod tests {
         let mut cipher = MoonlightVideoCipher::new(&[5; 16], 1).unwrap();
         let packets = packetizer.packetize(1, 0, false, 0, &[&[0x41, 1]], Some(&mut cipher)).unwrap();
         assert_eq!(packets.len(), 2);
-        assert!(packets.iter().all(|packet| packet.len() == MOONLIGHT_VIDEO_PREFIX_BYTES + 64));
+        assert!(packets.iter().all(|packet| packet.len() == MOONLIGHT_VIDEO_PREFIX_BYTES + 1216));
     }
 
     #[test]
     fn rejects_invalid_packet_size_and_frame_limits() {
         assert!(MoonlightVideoPacketizer::new(MoonlightVideoConfig { shard_size: 32, ..MoonlightVideoConfig::default() }).is_err());
-        let mut packetizer = MoonlightVideoPacketizer::new(MoonlightVideoConfig { shard_size: 33, ..MoonlightVideoConfig::default() }).unwrap();
+        let mut packetizer = MoonlightVideoPacketizer::new(MoonlightVideoConfig { shard_size: 40, ..MoonlightVideoConfig::default() }).unwrap();
         let too_large = vec![0x41; 33 * 255 * 4];
         assert!(matches!(packetizer.packetize(0, 0, false, 0, &[&too_large], None), Err(MoonlightPacketError::TooManyBlocks(_))));
     }
