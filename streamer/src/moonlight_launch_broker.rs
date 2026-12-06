@@ -429,7 +429,7 @@ impl MoonlightLaunchBroker {
             expires,
             state: Arc::new(Mutex::new(Launch {
                 client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener, cipher,
-                session: MoonlightRtspSession::for_stock_client(session_id, media.ports(), ping_token, connect_token),
+                session: MoonlightRtspSession::for_stock_client(session_id, media.ports(), ping_token, connect_token, self.audio_source.is_some()),
                 media, prepared_video: None, prepared_audio: None, play_acknowledged: false, control_authenticated: false,
                 lifecycle: lifecycle.clone(), expires,
             })),
@@ -813,7 +813,7 @@ mod tests {
         assert!(describe.contains("a=rtpmap:96 H264/90000"));
         assert!(describe.contains("a=x-ss-general.encryptionSupported:1"));
         assert!(describe.contains("a=x-ss-general.encryptionRequested:1"));
-        assert!(!describe.contains("m=audio"));
+        assert_eq!(describe.contains("a=rtpmap:97 opus/48000/2"), attach_video);
 
         let transport = "Transport: unicast;X-GS-ClientPort=50000-50001\r\n";
         let (audio, event) = transact(3, "SETUP", "streamid=audio/0/0", transport, "");

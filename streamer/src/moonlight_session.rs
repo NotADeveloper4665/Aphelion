@@ -120,6 +120,7 @@ struct StockNegotiation {
     connect_token: NonZeroU32,
     video_prepared: bool,
     requested_audio: Option<Result<StereoProfile, &'static str>>,
+    audio_offered: bool,
 }
 
 pub struct MoonlightRtspSession {
@@ -148,10 +149,10 @@ impl MoonlightRtspSession {
 
     pub(crate) fn for_stock_client(
         session_id: String, media_ports: MoonlightMediaPorts, ping_token: String,
-        connect_token: NonZeroU32,
+        connect_token: NonZeroU32, audio_offered: bool,
     ) -> Self {
         let mut session = Self::with_media_ports(session_id, media_ports);
-        session.stock = Some(StockNegotiation { described: false, ping_token, connect_token, video_prepared: false, requested_audio: None });
+        session.stock = Some(StockNegotiation { described: false, ping_token, connect_token, video_prepared: false, requested_audio: None, audio_offered });
         session
     }
 
@@ -326,12 +327,19 @@ impl MoonlightRtspSession {
             "DESCRIBE" if self.state == SessionState::AwaitingAnnounce && self.tracks == 0 => {
                 stock.described = true;
                 output.response.headers.push(("Content-Type".into(), "application/sdp".into()));
-                // No audio, input, surround, or optional encryption capabilities are
-                // advertised before the managed media path actually provides them.
-                output.response.body = format!(
+                // Only advertise stereo Opus for an explicitly configured source.
+                // No input, surround, or unimplemented encryption is advertised.
+                let mut sdp = format!(
                     "v=0\r\ns=Aphelion\r\nt=0 0\r\na=x-ss-general.encryptionSupported:{SS_ENC_CONTROL_V2}\r\na=x-ss-general.encryptionRequested:{SS_ENC_CONTROL_V2}\r\nm=video {} RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:streamid=video/0/0\r\n",
                     ports.video.rtp(),
-                ).into_bytes();
+                );
+                if stock.audio_offered {
+                    sdp.push_str(&format!(
+                        "m=audio {} RTP/AVP 97\r\na=rtpmap:97 opus/48000/2\r\na=control:streamid=audio/0/0\r\n",
+                        ports.audio.rtp(),
+                    ));
+                }
+                output.response.body = sdp.into_bytes();
             }
             "SETUP" if stock.described && matches!(self.state, SessionState::AwaitingAnnounce | SessionState::Configuring) => {
                 let Some(track) = stock_track(&request.target) else {
