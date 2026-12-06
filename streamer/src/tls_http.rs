@@ -437,17 +437,19 @@ mod tests {
                 (Some((SERVER_CERT, SERVER_KEY)), false),
                 (None, false),
             ] {
-                exchange(&listener, version, identity, allowed);
+                exchange(&listener, version, identity, allowed, false);
+                exchange(&listener, version, identity, allowed, true);
             }
         }
         assert!(store.remove_client("stored-id").unwrap());
-        exchange(&listener, &rustls::version::TLS13, Some((CLIENT_CERT, CLIENT_KEY)), false);
+        exchange(&listener, &rustls::version::TLS13, Some((CLIENT_CERT, CLIENT_KEY)), false, true);
 
         fn exchange(
             listener: &Arc<PairedTlsHttpListener>,
             version: &'static rustls::SupportedProtocolVersion,
             identity: Option<(&[u8], &[u8])>,
             allowed: bool,
+            discovery: bool,
         ) {
             let builder = ClientConfig::builder_with_protocol_versions(&[version])
                 .dangerous()
@@ -464,23 +466,38 @@ mod tests {
             let local_addr = socket.local_addr().unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let listener = listener.clone();
-            let serving = thread::spawn(move || listener.serve_once(|request, client, peer| {
-                assert!(allowed, "unauthorized request reached the application");
-                assert_eq!(client.client_id(), "stored-id");
-                assert_eq!(client.client_name(), "paired phone");
-                assert_eq!(peer, local_addr);
-                assert_eq!(request.path, "/launch");
-                HttpResponse::xml(HttpStatus::Ok, "<root/>")
-            }));
+            let serving = thread::spawn(move || {
+                if discovery {
+                    use crate::moonlight_discovery::{AppId, DiscoveryApp, MoonlightDiscovery};
+                    MoonlightDiscovery::new(1, "Aphelion".into(), vec![DiscoveryApp {
+                        id: AppId::new(7).unwrap(), title: "Desktop & Games".into(),
+                    }]).unwrap().serve_once(&listener, || panic!("catalog must not read active app"))
+                } else {
+                    listener.serve_once(|request, client, peer| {
+                        assert!(allowed, "unauthorized request reached the application");
+                        assert_eq!(client.client_id(), "stored-id");
+                        assert_eq!(client.client_name(), "paired phone");
+                        assert_eq!(peer, local_addr);
+                        assert_eq!(request.path, "/launch");
+                        HttpResponse::xml(HttpStatus::Ok, "<root/>")
+                    })
+                }
+            });
 
             let name = ServerName::try_from("localhost").unwrap();
             let mut stream = StreamOwned::new(ClientConnection::new(Arc::new(config), name).unwrap(), socket);
             let mut response = Vec::new();
-            let result = stream.write_all(b"GET /launch?uniqueid=claimed-id HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            let path = if discovery { "/applist" } else { "/launch" };
+            let request = format!("GET {path}?uniqueid=claimed-id HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let result = stream.write_all(request.as_bytes())
                 .and_then(|_| stream.read_to_end(&mut response));
             assert_eq!(serving.join().unwrap().is_ok(), allowed);
             assert_eq!(result.is_ok(), allowed);
             assert_eq!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), allowed);
+            if allowed && discovery {
+                let xml = std::str::from_utf8(&response).unwrap();
+                assert!(xml.contains("<App><AppTitle>Desktop &amp; Games</AppTitle><ID>7</ID><IsHdrSupported>0</IsHdrSupported></App>"));
+            }
         }
     }
 

@@ -321,3 +321,4 @@ pub mod http;
 pub mod moonlight_pairing_coordinator;
 pub mod tls_http;
 pub mod moonlight_pairing_https;
+pub mod moonlight_discovery;
