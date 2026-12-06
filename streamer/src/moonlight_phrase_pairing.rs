@@ -51,7 +51,7 @@ impl PhrasePairing {
         scrypt::scrypt(phrase.as_bytes(), PHRASE_SALT, &params, &mut raw[..])
             .map_err(|_| io::Error::other("could not derive pairing key"))?;
         let server_pem = pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, server_der)
-            .map_err(io::Error::other)?;
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cannot encode the Aphelion certificate as PEM"))?;
         Ok(Self {
             key: Zeroizing::new(hex(&raw[..])), server_pem, store,
             attempts: VecDeque::new(), pending: HashMap::new(),
