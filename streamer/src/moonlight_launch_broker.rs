@@ -130,6 +130,16 @@ struct BrokerState {
     launches: Vec<Slot>,
     used_keys: HashSet<[u8; 32]>,
 }
+impl BrokerState {
+    fn reap(&mut self, now: Instant) {
+        self.launches.retain(|slot| {
+            if slot.lifecycle.live(now, slot.expires) { return true; }
+            slot.close_listener();
+            false
+        });
+    }
+}
+
 struct Slot {
     client_id: String,
     app_id: AppId,
@@ -137,12 +147,21 @@ struct Slot {
     state: Arc<Mutex<Launch>>,
     lifecycle: Arc<PlaybackLease>,
 }
+impl Slot {
+    fn close_listener(&self) {
+        self.lifecycle.stopped.store(true, Ordering::Release);
+        if let Ok(mut launch) = self.state.try_lock() {
+            launch.listener.take();
+        }
+    }
+}
+
 struct Launch {
     client_id: String,
     app_id: AppId,
     key_id: u32,
     expected_peer: IpAddr,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     cipher: MoonlightRtspCipher,
     session: MoonlightRtspSession,
     media: LaunchMedia,
@@ -349,7 +368,7 @@ impl MoonlightLaunchBroker {
         self.stopping.store(true, Ordering::Release);
         if let Ok(mut state) = self.state.lock() {
             for slot in state.launches.drain(..) {
-                slot.lifecycle.stopped.store(true, Ordering::Release);
+                slot.close_listener();
             }
         }
     }
@@ -393,7 +412,7 @@ impl MoonlightLaunchBroker {
         if self.stopping.load(Ordering::Acquire) {
             return launch_failure(HttpStatus::ServiceUnavailable, 503);
         }
-        state.launches.retain(|lease| lease.lifecycle.live(now, lease.expires));
+        state.reap(now);
         if state.used_keys.contains(&key_hash) {
             return launch_failure(HttpStatus::BadRequest, 400);
         }
@@ -428,7 +447,7 @@ impl MoonlightLaunchBroker {
             app_id,
             expires,
             state: Arc::new(Mutex::new(Launch {
-                client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener, cipher,
+                client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener: Some(listener), cipher,
                 session: MoonlightRtspSession::for_stock_client(session_id, media.ports(), ping_token, connect_token, self.audio_source.is_some()),
                 media, prepared_video: None, prepared_audio: None, play_acknowledged: false, control_authenticated: false,
                 lifecycle: lifecycle.clone(), expires,
@@ -453,7 +472,8 @@ impl MoonlightLaunchBroker {
             if !launch.lifecycle.live(Instant::now(), launch.expires) || launch.session.state() == SessionState::Closed {
                 continue;
             }
-            let (mut stream, peer) = match launch.listener.accept() {
+            let Some(listener) = &launch.listener else { continue; };
+            let (mut stream, peer) = match listener.accept() {
                 Ok(connection) => connection,
                 Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
                 Err(error) => return Err(RtspConnectionError::Io(error)),
@@ -503,7 +523,10 @@ impl MoonlightLaunchBroker {
                 key_id: launch.key_id, event, video_prepare_error,
             };
             let closed = launch.session.state() == SessionState::Closed;
-            if closed { launch.lifecycle.stopped.store(true, Ordering::Release); }
+            if closed {
+                launch.lifecycle.stopped.store(true, Ordering::Release);
+                launch.listener.take();
+            }
             drop(launch);
             if closed {
                 self.state.lock().map_err(|_| lock_error())?.launches
@@ -644,7 +667,7 @@ impl MoonlightLaunchBroker {
     fn active_launches(&self) -> Result<Vec<Arc<Mutex<Launch>>>, RtspConnectionError> {
         let mut state = self.state.lock().map_err(|_| lock_error())?;
         let now = Instant::now();
-        state.launches.retain(|lease| lease.lifecycle.live(now, lease.expires));
+        state.reap(now);
         Ok(state.launches.iter().map(|slot| slot.state.clone()).collect())
     }
 }
@@ -966,20 +989,22 @@ mod tests {
             let (teardown, event) = transact(9, "TEARDOWN", "/", &session_header, "");
             assert!(teardown.starts_with("RTSP/1.0 200 OK"));
             assert_eq!(event, Some(SessionEvent::Teardown));
-            drop(slot);
             assert_eq!(video.pump_once().unwrap(), None);
             assert_eq!(audio_worker.pump_once().unwrap(), None);
             assert_eq!(broker.active_app(), None);
-            assert!(TcpStream::connect(address).is_err());
+            assert!(slot.lock().unwrap().listener.is_none(), "TEARDOWN closes the owned listener even while a slot reference exists");
+            assert!(broker.state.lock().unwrap().launches.is_empty());
+            drop(slot);
             assert!(launch(4).contains("<gamesession>0</gamesession>"));
             return;
         }
         assert!(broker.take_ready_video().unwrap().is_none(), "unattached broker never starts video");
 
-        drop(slot);
         broker.state.lock().unwrap().launches[0].expires = Instant::now();
         assert!(broker.poll_rtsp().unwrap().is_none());
-        assert!(TcpStream::connect(address).is_err());
+        assert!(slot.lock().unwrap().listener.is_none(), "expiry closes the owned listener, not just registry metadata");
+        assert!(broker.state.lock().unwrap().launches.is_empty());
+        drop(slot);
         assert!(launch(4).contains("<gamesession>0</gamesession>"));
     }
 }
