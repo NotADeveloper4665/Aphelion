@@ -41,6 +41,14 @@ def main(host_log, client_log, fps):
         jitter = p95([abs(d - target) for d in deltas])
         print(f"FRAME_TIMING {name}: median gap={statistics.median(deltas)/1000:.2f} ms "
               f"p95 absolute deviation={jitter/1000:.2f} ms gaps over target+4ms={late}")
+    late_send = [(a, b) for a, b in pairs if host[b][2]-host[a][2] > target + 4000]
+    late_ready = sum(host[b][1]-host[a][1] > target + 4000 for a, b in late_send)
+    prior_send_busy = sum(host[a][3] > host[b][1] for a, b in late_send
+                          if host[b][1]-host[a][1] <= target + 4000)
+    print(f"FRAME_TIMING late-send breakdown: late-ready={late_ready} "
+          f"prior-send-still-active={prior_send_busy} "
+          f"other={len(late_send)-late_ready-prior_send_busy}")
+    print(f"FRAME_TIMING ready-to-first-UDP p95={p95([host[b][2]-host[b][1] for _, b in pairs])/1000:.2f} ms")
     print(f"FRAME_TIMING packetization p95={p95([host[b][4] for _, b in pairs])/1000:.2f} ms; "
           f"first-to-last UDP send p95={p95([host[b][3]-host[b][2] for _, b in pairs])/1000:.2f} ms")
 

@@ -272,10 +272,12 @@ impl GstEncodedVideo {
             })?);
         }
         let stdout = source.child.stdout.take().ok_or_else(|| io::Error::other("missing GStreamer H.264 pipe"))?;
+        let eager_aud = matches!(input, GstInput::KwinDmaBuf(_))
+            && env::var("APHELION_EXPERIMENT_EAGER_AUD").as_deref() == Ok("1");
         let (sender, output) = mpsc::sync_channel(2);
         source.output = Some(output);
         source.reader = Some(thread::Builder::new().name("aphelion-encoded-video".into()).spawn(move || {
-            if let Err(error) = read_units(stdout, &sender) { let _ = sender.send(Err(error)); }
+            if let Err(error) = read_units(stdout, &sender, eager_aud) { let _ = sender.send(Err(error)); }
         })?);
         Ok(source)
     }
@@ -318,9 +320,10 @@ impl Drop for GstEncodedVideo {
     }
 }
 
-fn read_units(mut bytes: impl Read, output: &SyncSender<io::Result<EncodedAccessUnit>>) -> io::Result<()> {
+fn read_units(mut bytes: impl Read, output: &SyncSender<io::Result<EncodedAccessUnit>>, eager_aud: bool) -> io::Result<()> {
     let mut chunk = [0; 16 * 1024];
-    let mut parser = AnnexBAccessUnitParser::default();
+    let mut parser = if eager_aud { AnnexBAccessUnitParser::with_eager_aud_boundary() }
+        else { AnnexBAccessUnitParser::default() };
     loop {
         let count = match bytes.read(&mut chunk) {
             Ok(0) => return Ok(()),
@@ -409,7 +412,7 @@ mod tests {
     fn reads_annex_b_units_but_does_not_release_incomplete_final_frames() {
         let (tx, rx) = mpsc::sync_channel(2);
         let stream = b"\0\0\x01\x09a\0\0\x01\x67b\0\0\x01\x68c\0\0\x01\x65d\0\0\x01\x09e\0\0\x01\x41f";
-        read_units(&stream[..], &tx).unwrap();
+        read_units(&stream[..], &tx, false).unwrap();
         let first = rx.try_recv().unwrap().unwrap();
         assert_eq!(first.nals.iter().map(|n| n[0] & 31).collect::<Vec<_>>(), [9, 7, 8, 5]);
         assert!(rx.try_recv().is_err());

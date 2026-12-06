@@ -335,9 +335,14 @@ fn send_unit(output: &SyncSender<EncodedAccessUnit>, timestamps: &Mutex<VecDeque
 pub(crate) struct AnnexBAccessUnitParser {
     bytes: Vec<u8>,
     current: Vec<Vec<u8>>,
+    eager_aud_boundary: bool,
 }
 
 impl AnnexBAccessUnitParser {
+    pub(crate) fn with_eager_aud_boundary() -> Self {
+        Self { eager_aud_boundary: true, ..Self::default() }
+    }
+
     pub(crate) fn buffered_bytes(&self) -> usize {
         self.bytes.len() + self.current.iter().map(Vec::len).sum::<usize>()
     }
@@ -345,7 +350,7 @@ impl AnnexBAccessUnitParser {
     pub(crate) fn push(&mut self, input: &[u8]) -> Vec<Vec<Vec<u8>>> {
         self.bytes.extend_from_slice(input);
         let starts = start_codes(&self.bytes);
-        if starts.len() < 2 { return Vec::new(); }
+        if starts.len() < 2 && !self.eager_aud_boundary { return Vec::new(); }
         let mut complete = Vec::new();
         let mut consumed = 0;
         for pair in starts.windows(2) {
@@ -355,6 +360,16 @@ impl AnnexBAccessUnitParser {
                 self.push_nal(nal.to_vec(), &mut complete);
             }
             consumed = next;
+        }
+        if self.eager_aud_boundary {
+            if let Some(&(start, prefix)) = starts.last() {
+                // The subsequent AUD header proves the previous access unit's
+                // boundary. Keep the AUD itself buffered until its NAL is complete.
+                if self.bytes.get(start + prefix).is_some_and(|header| header & 0x1f == 9) &&
+                    self.current.iter().any(|nal| nal.first().is_some_and(|h| matches!(h & 0x1f, 1..=5))) {
+                    complete.push(std::mem::take(&mut self.current));
+                }
+            }
         }
         self.bytes.drain(..consumed);
         complete
@@ -407,6 +422,18 @@ mod tests {
         assert_eq!(complete.len(), 1);
         assert_eq!(complete[0], vec![vec![0x09, 0xf0], vec![0x65, 1]]);
         assert_eq!(parser.finish().unwrap(), vec![vec![0x09, 0xf0], vec![0x41, 2]]);
+    }
+
+    #[test]
+    fn eager_aud_releases_complete_picture_without_waiting_for_next_slice() {
+        let mut parser = AnnexBAccessUnitParser::with_eager_aud_boundary();
+        assert!(parser.push(&[0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x65, 1]).is_empty());
+        assert!(parser.push(&[0, 0, 0, 1]).is_empty());
+        let complete = parser.push(&[0x09]);
+        assert_eq!(complete, vec![vec![vec![0x09, 0xf0], vec![0x65, 1]]]);
+        assert!(parser.push(&[0xf0, 0, 0, 1, 0x41, 2]).is_empty());
+        let complete = parser.push(&[0, 0, 1, 0x09]);
+        assert_eq!(complete, vec![vec![vec![0x09, 0xf0], vec![0x41, 2]]]);
     }
 
     #[test]
