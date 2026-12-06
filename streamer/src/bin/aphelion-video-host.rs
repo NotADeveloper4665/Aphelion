@@ -8,6 +8,9 @@ mod mdns;
 #[cfg(target_os = "linux")]
 #[path = "aphelion_video_host/dmabuf_probe.rs"]
 mod dmabuf_probe;
+#[cfg(target_os = "linux")]
+#[path = "aphelion_video_host/private_kde.rs"]
+mod private_kde;
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -55,6 +58,7 @@ mod linux {
         "aphelion-video-host pair-phrase STATE_DIR\n",
         "aphelion-video-host probe-dmabuf-nvenc\n",
         "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=software|nvenc|gst-nvenc|gst-x264] [--phrase-pair]\n",
+        "aphelion-video-host serve-kde STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT --encoder=gst-nvenc|gst-x264 [--input] [--phrase-pair]\n",
         "aphelion-video-host serve-xvfb STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT X11_DISPLAY --encoder=gst-nvenc|gst-x264 [--phrase-pair]\n",
         "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc] [--phrase-pair]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
@@ -66,7 +70,7 @@ mod linux {
     pub fn run() -> Result<(), ErrorBox> {
         let mut args: Vec<_> = std::env::args().skip(1).collect();
         let count = args.iter().filter(|arg| arg.as_str() == "--phrase-pair").count();
-        if count > 1 || (count == 1 && !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb" | "serve-portal"))) {
+        if count > 1 || (count == 1 && !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb" | "serve-kde" | "serve-portal"))) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "--phrase-pair is only valid once when serving").into());
         }
         let phrase_pairing = count == 1;
@@ -79,11 +83,11 @@ mod linux {
             ["gst-x264"] => (H264Backend::Software, Some(GstEncoder::X264)),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose one encoder: software, nvenc, gst-nvenc, or gst-x264").into()),
         };
-        if gst_encoder.is_some() && !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb")) {
+        if gst_encoder.is_some() && !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb" | "serve-kde")) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the encoded GStreamer path requires an explicitly provided headless node").into());
         }
         if !requested.is_empty() {
-            if !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb" | "serve-portal")) {
+            if !matches!(args.first().map(String::as_str), Some("serve" | "serve-xvfb" | "serve-kde" | "serve-portal")) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--encoder is only valid for serving").into());
             }
             args.retain(|arg| !arg.starts_with("--encoder="));
@@ -96,8 +100,8 @@ mod linux {
         };
         if mdns_interface.is_some() { args.retain(|arg| !arg.starts_with("--mdns-interface=")); }
         let input_count = args.iter().filter(|arg| arg.as_str() == "--input").count();
-        if input_count > 1 || (input_count == 1 && args.first().map(String::as_str) != Some("serve-portal")) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--input requires the local serve-portal chooser").into());
+        if input_count > 1 || (input_count == 1 && !matches!(args.first().map(String::as_str), Some("serve-portal" | "serve-kde"))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--input requires the local portal chooser or the isolated KDE launcher").into());
         }
         let input = input_count == 1;
         if input { args.retain(|arg| arg != "--input"); }
@@ -151,6 +155,11 @@ mod linux {
                 serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, stop_flag()?,
                     None, video_encoder, phrase_pairing, None,
                     move |broker, desktop| broker.with_headless_encoder(desktop, source, encoder))
+            }
+            [cmd, state, ip, http, https] if cmd == "serve-kde" => {
+                let encoder = gst_encoder.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
+                    "private KDE requires --encoder=gst-nvenc or --encoder=gst-x264"))?;
+                serve_kde(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, encoder, input, phrase_pairing)
             }
             [cmd, state, ip, http, https] if cmd == "serve-portal" => {
                 let ip = ip.parse()?;
@@ -217,6 +226,25 @@ mod linux {
         println!("Observed {} DMA-BUF imports, no reported CPU-copy fallback, and {} bytes of NVENC H.264 with IDR and delta output",
             evidence.imports, evidence.encoded_bytes);
         Ok(())
+    }
+
+    fn serve_kde(state: &Path, ip: IpAddr, http: u16, https: u16,
+        encoder: GstEncoder, input: bool, phrase_pairing: bool) -> Result<(), ErrorBox> {
+        let stopping = stop_flag()?;
+        let mut desktop = super::private_kde::PrivateKde::start(stopping.clone(), input)?;
+        let source = GstInput::KwinPipeWire(desktop.node);
+        encoder.validate_plugins(&source)?;
+        let input = desktop.input.take();
+        let result = serve(state, ip, http, https, stopping, None, H264Backend::Software,
+            phrase_pairing, None, move |broker, app| {
+                let broker = broker.with_headless_encoder(app, source, encoder)?;
+                match input {
+                    Some(backend) => broker.with_approved_desktop_input(backend),
+                    None => Ok(broker),
+                }
+            });
+        drop(desktop);
+        result
     }
 
     fn serve_portal(state: &Path, ip: IpAddr, http: u16, https: u16, audio: Option<String>, input: bool, video_encoder: H264Backend, phrase_pairing: bool, mdns_scope: Option<Scope>) -> Result<(), ErrorBox> {

@@ -105,3 +105,36 @@ Encoded-arrival times are not GPU-capture timestamps, so the new path does not
 report capture-to-send latency. It uses a one-second GOP instead of restarting
 the encoder on a keyframe request. Hardware latency, frame ownership, and
 GPU-side zero-copy stay separate acceptance gates.
+
+
+## Private KDE/Plasma desktop (opt-in)
+
+```sh
+cargo build -p aphelion-streamer --bin aphelion-video-host
+python3 scripts/aphelion-kde.py --tailscale --phrase-pair
+```
+
+This alternative launcher starts its own KWin compositor, one virtual display,
+Plasma shell, Xwayland, D-Bus and PipeWire. Run it as the normal user, over SSH if
+needed. It never attaches to the currently logged-in KDE session, does not use
+a shared portal approval or global KWin bypass, and does not run Syzygy. Stop the
+previous headless Aphelion instance before switching; it uses the same private
+pairing store and default Tailscale address/ports. Ctrl+C or `stop` shuts down the
+private session.
+
+By default, authenticated playback sessions may send supported keyboard keys,
+relative pointer movement and buttons to this private KWin compositor only. Use
+`--view-only` to omit that capability, not merely to hide controls in the client.
+This route does not accept absolute pointer, touch, gamepad, or audio input;
+audio playback is not yet enabled either. Use relative mouse mode on your client.
+
+`--size 1920x1080` sets the virtual canvas and `--encoder gst-x264` is an explicit
+software alternative to the default NVENC if the matching GStreamer element is
+already installed. Pass `-- APPLICATION ARG...` to open a specific program on the
+private desktop. KWin needs an accessible, working DRM render device. The script
+checks commands and fails without installing anything or starting a different
+desktop on error. The original Xvfb launcher remains available.
+
+KWin provides the selected private output as a PipeWire stream; Aphelion passes
+only encoded H.264 through the encoder pipe. GPU-native capture, zero-copy,
+and latency comparisons are separate verification targets.

@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && $# == 2 ]] || exit 2
 client=$1 mode=$2
-[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb ]] || exit 2
+[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb || "$mode" == kde ]] || exit 2
 dir="$(mktemp -d "${RUNNER_TEMP:?}/aphelion-headless.XXXXXX")"
 launcher=
 cleanup() {
@@ -28,7 +28,7 @@ state="$dir/state"
 mkfifo "$dir/stdin"
 exec 9<>"$dir/stdin"
 width=640 height=360 client_mode=--video-only virtual=0
-if [[ "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb ]]; then
+if [[ "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p || "$mode" == gst-encoded-xvfb || "$mode" == kde ]]; then
     width=1280 height=720 client_mode=--720p-remote
 fi
 canvas="${width}x${height}"
@@ -42,10 +42,16 @@ else
     args+=(--display :83 -- bash -c 'xsetroot -solid white && touch "$1"' _ "$dir/painted")
 fi
 bash -n scripts/aphelion-headless.sh
-bash scripts/aphelion-headless.sh "${args[@]}" <&9 9<&- >"$dir/host.log" 2>&1 &
+if [[ "$mode" == kde ]]; then
+    python3 scripts/aphelion-kde.py --state "$state" --size 1280x720 --http 0 --https 0 \
+        --encoder gst-x264 -- xmessage -center -geometry 520x220 -bg white -fg black "Aphelion private KDE" \
+        <&9 9<&- >"$dir/host.log" 2>&1 &
+else
+    bash scripts/aphelion-headless.sh "${args[@]}" <&9 9<&- >"$dir/host.log" 2>&1 &
+fi
 launcher=$!
 https=
-for _ in {1..200}; do
+for _ in {1..800}; do
     https="$(sed -n 's/^READY http=127[.]0[.]0[.]1:[0-9]* https=\(127[.]0[.]0[.]1:[0-9]*\)$/\1/p' "$dir/host.log" | head -1)"
     [[ -z "$https" ]] || break
     kill -0 "$launcher" 2>/dev/null || break
@@ -99,6 +105,8 @@ w, h = map(int, sys.argv[3:5])
 assert len(data) == w * h
 if sys.argv[2] in {"virtual", "gst-encoded-xvfb"}:
     assert min(data) >= 230, "decoded capture did not match the white Xvfb desktop"
+elif sys.argv[2] == "kde":
+    assert min(data) < 120 and max(data) > 190, "no rendered KDE or application pixels"
 else:
     upper = data[(h // 4) * w:(h // 4 + 1) * w]
     assert max(upper) - min(upper) > 100, "decoded source did not contain the expected luminance bars"

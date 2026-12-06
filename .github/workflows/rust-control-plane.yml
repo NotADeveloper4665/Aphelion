@@ -21,6 +21,8 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Verify the private KDE launcher boundary
+        run: python3 streamer/tests/test_kde_launcher.py
       - name: Verify opt-in Syzygy phrase proof and authenticated TLS
         run: timeout --kill-after=5s 75s python3 streamer/tests/phrase_pairing_wire.py
       - name: Check out the Occultation pairing implementation
@@ -90,6 +92,16 @@ jobs:
           for mode in pattern virtual pattern-720p-remote gst-encoded-720p gst-encoded-xvfb; do
             timeout --kill-after=5s 75s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" "$mode"
           done
+      - name: Exercise private KWin playback when a fake render node is available
+        run: |
+          set -euo pipefail
+          if ! sudo modprobe vgem || ! compgen -G '/dev/dri/renderD*' > /dev/null; then
+            echo "::notice::No virtual DRM render node; native private KDE playback was not verified"
+            exit 0
+          fi
+          sudo apt-get install --no-install-recommends -y kwin-wayland plasma-workspace xwayland libegl-mesa0
+          sudo chmod a+rw /dev/dri/renderD*
+          LIBGL_ALWAYS_SOFTWARE=1 timeout --kill-after=5s 110s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" kde
       - name: Install isolated mDNS test dependencies
         run: sudo apt-get install --no-install-recommends -y avahi-daemon avahi-utils tcpdump python3-scapy
       - name: Verify opt-in Moonlight discovery and withdrawal on a private link

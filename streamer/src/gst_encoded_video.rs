@@ -22,14 +22,15 @@ const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub enum GstInput {
     PipeWire(u32),
+    KwinPipeWire(u32),
     Xvfb(String),
 }
 
 impl GstInput {
     pub(crate) fn validate(&self) -> io::Result<()> {
         match self {
-            Self::PipeWire(0) => Err(io::Error::new(io::ErrorKind::InvalidInput, "PipeWire node must be nonzero")),
-            Self::PipeWire(_) => Ok(()),
+            Self::PipeWire(0) | Self::KwinPipeWire(0) => Err(io::Error::new(io::ErrorKind::InvalidInput, "PipeWire node must be nonzero")),
+            Self::PipeWire(_) | Self::KwinPipeWire(_) => Ok(()),
             Self::Xvfb(display) => {
                 let number = display.strip_prefix(':').and_then(|n| n.parse::<u16>().ok())
                     .filter(|n| (10..=9999).contains(n) && format!(":{n}") == *display);
@@ -70,6 +71,7 @@ impl GstEncoder {
         let common = ["videoconvert", self.plugin(), "h264parse"];
         let required: &[&str] = match input {
             GstInput::PipeWire(_) => &["pipewiresrc"],
+            GstInput::KwinPipeWire(_) => &["pipewiresrc", "videoscale", "videorate"],
             GstInput::Xvfb(_) => &["ximagesrc", "videoscale", "videorate"],
         };
         for plugin in common.into_iter().chain(required.iter().copied()) {
@@ -87,7 +89,7 @@ impl GstEncoder {
 fn pipeline(source: &GstInput, profile: EncoderConfig, encoder: GstEncoder) -> Vec<String> {
     let mut args = vec!["-q".into()];
     match source {
-        GstInput::PipeWire(node) => args.extend(["pipewiresrc".into(), format!("path={node}"), "do-timestamp=true".into()]),
+        GstInput::PipeWire(node) | GstInput::KwinPipeWire(node) => args.extend(["pipewiresrc".into(), format!("path={node}"), "do-timestamp=true".into()]),
         GstInput::Xvfb(display) => args.extend(["ximagesrc".into(), format!("display-name={display}"),
             "use-damage=false".into(), "show-pointer=false".into(), "do-timestamp=true".into()]),
     }
@@ -99,9 +101,12 @@ fn pipeline(source: &GstInput, profile: EncoderConfig, encoder: GstEncoder) -> V
                 profile.width, profile.height, profile.frames_per_second));
             args.extend(["!", "videoconvert", "!", "video/x-raw,format=NV12"].into_iter().map(str::to_owned));
         }
-        GstInput::Xvfb(_) => {
-            // The virtual canvas is fixed; negotiate the client profile locally
-            // rather than relaying through a separate fixed-format PipeWire node.
+        GstInput::Xvfb(_) | GstInput::KwinPipeWire(_) => {
+            if matches!(source, GstInput::KwinPipeWire(_)) {
+                // Keep this first version on CPU-visible video. Do not claim
+                // DMA-BUF import or accept unknown GPU modifier layouts here.
+                args.extend(["video/x-raw", "!"].into_iter().map(str::to_owned));
+            }
             args.extend(["videoconvert", "!", "videoscale", "!", "videorate", "!"].into_iter().map(str::to_owned));
             args.push(format!("video/x-raw,format=NV12,width={},height={},framerate={}/1",
                 profile.width, profile.height, profile.frames_per_second));
