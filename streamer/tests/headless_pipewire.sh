@@ -6,9 +6,14 @@ set -euo pipefail
 client="$1"
 dir="$(mktemp -d "${RUNNER_TEMP:?}/aphelion-pipewire.XXXXXX")"
 pids=()
+supervisor=
 cleanup() {
     local result=$?
     trap - EXIT
+    if [[ -n "$supervisor" ]]; then
+        kill "$supervisor" 2>/dev/null || :
+        wait "$supervisor" 2>/dev/null || :
+    fi
     if (("${#pids[@]}")); then
         kill "${pids[@]}" 2>/dev/null || :
         wait "${pids[@]}" 2>/dev/null || :
@@ -76,7 +81,6 @@ exec 9<>"$dir/terminal"
 APHELION_WORKER_KIND=native APHELION_NATIVE_ARGS="$(jq -cn --arg state "$host_state" --arg node "$node" '["serve",$state,"127.0.0.1","0","0",$node]')" \
     "$target/supervisor" --serve <&9 >"$dir/host.log" 2>&1 &
 supervisor=$!
-pids+=("$supervisor")
 ready=
 for _ in {1..160}; do
     ready="$(sed -n 's/^supervisor: start_host => //p' "$dir/host.log" | tail -1)"
@@ -113,7 +117,7 @@ for filename in sys.argv[1:]:
 PY
 printf 'stop\n' >&9
 wait "$supervisor"
-unset "pids[$((${`#pids[@]`}-1))]"
+supervisor=
 [[ ! -d "/proc/$host_pid" ]]
 summary="$(sed -n 's/^supervisor: client session lifecycle summary => //p' "$dir/host.log" | tail -1)"
 jq -e '.started_total==1 and .stopped_total==1 and .active_at_shutdown==0' <<<"$summary" >/dev/null
