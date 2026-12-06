@@ -502,7 +502,10 @@ mod tests {
 
     #[test]
     fn minimum_parity_and_percentage_both_fit_the_protocol_block_limit() {
-        assert_eq!(max_data_shards_per_block(0, 1), Some(254));
+        // Nonzero wire FEC for 252 data shards means at least three parity shards.
+        assert_eq!(fec_plan(252, 0, 1), Some((3, 1)));
+        assert_eq!(fec_plan(253, 0, 1), None);
+        assert_eq!(max_data_shards_per_block(0, 1), Some(252));
         assert_eq!(max_data_shards_per_block(20, 1), Some(212));
         assert_eq!(max_data_shards_per_block(100, 255), None);
         assert!(matches!(MoonlightVideoPacketizer::new(MoonlightVideoConfig { fec_percentage: 101, ..MoonlightVideoConfig::default() }), Err(MoonlightPacketError::InvalidFecPercentage(101))));

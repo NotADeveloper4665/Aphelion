@@ -65,7 +65,7 @@ fn differential_encode_and_single_loss_repair_with_pinned_moonlight_nanors() {
         // Rust suite can run without the pinned upstream submodules.
         return;
     };
-    for (payload, minimum, percent) in [(9, 1, 0), (130, 2, 20), (13000, 1, 20)] {
+    for (payload, minimum, percent) in [(9, 1, 0), (19, 2, 20), (130, 2, 20), (13000, 1, 20)] {
         let mut nal: Vec<u8> = (0..payload).map(|i| (i*67+101) as u8).collect();
         nal[0] = 0x65;
         let mut packetizer = MoonlightVideoPacketizer::new(MoonlightVideoConfig {
