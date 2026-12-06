@@ -1,0 +1,75 @@
+name: Aphelion Fedora 44 alpha RPM
+
+on:
+  push:
+    branches:
+      - prototype/rust-control-plane
+    paths:
+      - .github/workflows/aphelion-fedora-rpm.yml
+      - packaging/fedora/**
+      - Cargo.toml
+      - Cargo.lock
+      - streamer/**
+      - scripts/aphelion-kde.py
+      - docs/HEADLESS-STREAMING.md
+  workflow_dispatch:
+    inputs:
+      distribute:
+        description: Upload reviewed RPM and SRPM as a workflow artifact
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  fedora-44-x86_64:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 35
+    steps:
+      - name: Install Fedora build tools
+        run: dnf -y install git-core cargo cmake gcc gcc-c++ make opus-devel pkgconf-pkg-config rpm-build tar gzip
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build binary RPM and corresponding SRPM
+        shell: bash
+        env:
+          SHIP: ${{ inputs.distribute }}
+        run: |
+          set -euo pipefail
+          mode=--ci-smoke
+          if [[ "$SHIP" == true ]]; then
+            mode=--distribute
+          fi
+          bash packaging/fedora/build-alpha.sh "$mode" "$GITHUB_WORKSPACE/rpm-ci"
+      - name: Install Fedora RPM and verify installed entry points
+        shell: bash
+        run: |
+          set -euo pipefail
+          rpm=("$GITHUB_WORKSPACE"/rpm-ci/output/aphelion-[0-9]*.x86_64.rpm)
+          test "${#rpm[@]}" = 1
+          dnf -y install "${rpm[0]}"
+          aphelion-kde --help
+          for element in pipewiresrc h264parse glupload glcolorconvert; do
+            gst-inspect-1.0 "$element" >/dev/null
+          done
+          test -x /usr/libexec/aphelion/aphelion-kde.py
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          umask 077
+          mkdir "$work/state"
+          openssl req -new -newkey rsa:2048 -x509 -sha256 -nodes -days 1 \
+            -subj /CN=Aphelion-RPM-Smoke -keyout "$work/key.pem" -out "$work/cert.pem"
+          openssl x509 -in "$work/cert.pem" -outform DER -out "$work/cert.der"
+          openssl pkcs8 -topk8 -nocrypt -in "$work/key.pem" -outform DER -out "$work/key.der"
+          aphelion-video-host init "$work/state" "$work/cert.der" "$work/key.der"
+          test -s "$work/state/server.identity"
+      - name: Upload reviewed Fedora alpha RPM and corresponding source
+        if: github.event_name == 'workflow_dispatch' && inputs.distribute
+        uses: actions/upload-artifact@v4
+        with:
+          name: aphelion-fedora44-x86_64-alpha
+          path: rpm-ci/output/
+          if-no-files-found: error
