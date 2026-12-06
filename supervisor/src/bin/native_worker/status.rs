@@ -211,6 +211,37 @@ mod tests {
     }
 
     #[test]
+    fn pinned_stock_client_wire_records_reach_supervisor_lifecycle() {
+        let Some(path) = std::env::var_os("APHELION_STOCK_STATUS_RECORDS") else { return; };
+        let records = std::fs::read_to_string(path).unwrap();
+        let mut status = Status::new("stock-wire", 3);
+        let mut inbox = Inbox::default();
+        let mut registry = aphelion_supervisor::SessionRegistry::default();
+        let mut terminal = None;
+        inbox.take_line("VIDEO-STATUS/1 ready");
+        for line in records.lines() {
+            inbox.take_line(line);
+            for event in status.collect(&mut inbox) {
+                registry.apply_event(&event).unwrap();
+                assert_eq!(event.session_id.as_deref(), Some("session-stock-wire-3-1"));
+                if event.message_type == "session.started" {
+                    assert_eq!(status.health()["client_session_count"], 1);
+                    assert_eq!(status.health()["stream_ready"], true);
+                    assert_eq!(event.body["video"]["frames"], 1);
+                    assert!(event.body["video"]["bytes"].as_u64().unwrap() > 0);
+                } else {
+                    terminal = event.body["video"]["bytes"].as_u64();
+                }
+            }
+        }
+        assert!(terminal.is_some_and(|bytes| bytes > 0));
+        assert_eq!(status.health()["client_session_count"], 0);
+        assert_eq!(registry.started_total(), 1);
+        assert_eq!(registry.stopped_total(), 1);
+        assert_eq!(registry.active_count(), 0);
+    }
+
+    #[test]
     fn malformed_or_closed_stream_does_not_leave_a_phantom_client() {
         for malformed in [false, true] {
             let mut status = Status::new("worker", 1);

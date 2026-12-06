@@ -27,7 +27,13 @@ fn supervisor_owns_the_real_native_host_and_reaps_it_after_local_pairing() {
     fs::write(&cert, include_bytes!("../../streamer/tests/fixtures/server-cert.der")).unwrap();
     fs::write(&key, include_bytes!("../../streamer/tests/fixtures/server-key.der")).unwrap();
     assert!(Command::new(binary).arg("init").args([&state, &cert, &key]).status().unwrap().success());
-    let mut child = ChildGuard(Command::new(&supervisor).arg("--serve")
+    for _ in 0..2 {
+        verify_process_cycle(&supervisor, &state);
+    }
+}
+
+fn verify_process_cycle(supervisor: &std::path::Path, state: &std::path::Path) {
+    let mut child = ChildGuard(Command::new(supervisor).arg("--serve")
         .env("APHELION_WORKER_KIND", "native")
         .env("APHELION_NATIVE_ARGS", json!(["serve", state, "127.0.0.1", "0", "0", "42"]).to_string())
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());

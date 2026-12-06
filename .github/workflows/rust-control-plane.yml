@@ -48,8 +48,11 @@ jobs:
           cmake -S streamer/tests/stock_client -B "$build" \
             -DMOONLIGHT_SOURCE_DIR="$GITHUB_WORKSPACE/_moonlight_reference" -DCMAKE_BUILD_TYPE=Release
           cmake --build "$build" -j 2
-          APHELION_STOCK_CLIENT="$build/aphelion-stock-client" \
+          status="$RUNNER_TEMP/aphelion-stock-video-status"
+          APHELION_STOCK_CLIENT="$build/aphelion-stock-client" APHELION_STOCK_STATUS_RECORDS="$status" \
             cargo test -p aphelion-streamer pinned_stock_moonlight_client_receives_actual_h264_and_opus -- --nocapture
+          APHELION_STOCK_STATUS_RECORDS="$status" \
+            cargo test -p aphelion-supervisor --bin native-worker pinned_stock_client_wire_records_reach_supervisor_lifecycle -- --nocapture
       - name: Supervise the real opt-in native host
         run: APHELION_TEST_NATIVE_PROCESS=1 cargo test -p aphelion-supervisor --test native_supervisor -- --nocapture
 

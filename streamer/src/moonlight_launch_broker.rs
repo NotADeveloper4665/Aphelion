@@ -1139,6 +1139,10 @@ mod tests {
             .output().unwrap();
         assert!(decoded.status.success(), "stock IDR did not decode: {}", String::from_utf8_lossy(&decoded.stderr));
         assert_eq!(decoded.stdout.len(), 640 * 360);
+        if let Some(path) = std::env::var_os("APHELION_STOCK_STATUS_RECORDS") {
+            let records = observations.into_iter().map(|status| status.record(1)).collect::<Vec<_>>();
+            std::fs::write(path, records.join("\n") + "\n").unwrap();
+        }
     }
 
 }

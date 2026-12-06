@@ -36,7 +36,7 @@ The modern encrypted ENet control path now validates normalized keyboard, relati
 
 ## Stock client acceptance gate
 
-The hosted stock-client test builds the pinned Moonlight common C source and calls its real `LiStartConnection` with a URL produced by paired HTTPS launch. The Aphelion test host attaches real FFmpeg and Opus workers to an isolated deterministic source. The client must receive an H.264 IDR decode unit and audio, and FFmpeg must decode the captured video to the expected frame size. This is a localhost software gate, not a physical KDE portal or phone/hardware test.
+The hosted stock-client test builds the pinned Moonlight common C source and calls its real `LiStartConnection` with a URL produced by paired HTTPS launch. The Aphelion test host attaches real FFmpeg and Opus workers to an isolated deterministic source. The client must receive an H.264 IDR decode unit and audio, and FFmpeg must decode the captured video to the expected frame size. The same native video worker used by the host must observe exactly one first send and one teardown, with nonzero sender counters and nondecreasing totals. This is a localhost software gate, not a physical KDE portal or phone/hardware test.
 
 ## Rust-only streaming readiness boundary
 
