@@ -29,6 +29,14 @@ fn pipeline(node: u32, portal_fd: bool) -> Vec<String> {
         "do-timestamp=true", "!", DMABUF, "!",
         "queue", "max-size-buffers=2", "max-size-bytes=0", "max-size-time=0",
         "leaky=no", "!", "glupload", "!", "glcolorconvert", "!", GL, "!",
+    ].into_iter().map(str::to_owned));
+    if !portal_fd {
+        // RGBA conversion may pass an imported texture through untouched.
+        // Render an identity pass into a GL pool so NVENC can try registering
+        // an owned PBO. This can copy on the GPU; it must not copy via the CPU.
+        args.extend(["glshader", "!", GL, "!"].into_iter().map(str::to_owned));
+    }
+    args.extend([
         "nvh264enc", "zerolatency=true", "bframes=0", "aud=true", "!", "h264parse",
         "config-interval=-1", "!", "video/x-h264,stream-format=byte-stream,alignment=au",
         "!", "fdsink", "fd=1", "sync=false",
@@ -206,7 +214,9 @@ mod tests {
         let portal = pipeline(42, true);
         let private = pipeline(42, false);
         assert_eq!(&private[..5], &["-q", "pipewiresrc", "path=42", "num-buffers=12", "do-timestamp=true"]);
-        assert_eq!(private, portal.into_iter().filter(|a| a != "fd=0").collect::<Vec<_>>());
+        assert!(!portal.iter().any(|a| a == "glshader"));
+        assert!(private.windows(5).any(|a| a == ["glshader", "!", GL, "!", "nvh264enc"]));
+        assert!(!private.iter().any(|a| matches!(a.as_str(), "gldownload" | "videoconvert")));
     }
 
     #[test]
