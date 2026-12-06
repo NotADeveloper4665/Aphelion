@@ -323,3 +323,4 @@ pub mod tls_http;
 pub mod moonlight_bootstrap;
 pub mod moonlight_discovery;
 pub mod moonlight_launch_broker;
+mod moonlight_control;

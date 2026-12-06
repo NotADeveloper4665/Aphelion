@@ -136,7 +136,7 @@ impl ReservedUdpPortPair {
 
     pub(crate) fn rtp_socket(&self) -> &UdpSocket { &self.rtp }
 
-    fn into_sockets(self) -> (MediaPortPair, UdpSocket, UdpSocket) { (self.ports, self.rtp, self.rtcp) }
+    pub(crate) fn into_sockets(self) -> (MediaPortPair, UdpSocket, UdpSocket) { (self.ports, self.rtp, self.rtcp) }
 }
 
 #[derive(Debug)]

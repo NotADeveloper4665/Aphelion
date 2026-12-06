@@ -5,7 +5,7 @@
 //! port negotiation are implemented; authentication, pairing, control-channel
 //! association, UDP ping handling, and session-key negotiation remain separate work.
 
-use std::{collections::VecDeque, net::{IpAddr, SocketAddr}};
+use std::{collections::VecDeque, net::{IpAddr, SocketAddr}, num::NonZeroU32};
 
 use crate::moonlight_sdp::{parse_moonlight_sdp, MoonlightStreamProfile, VideoCodec};
 use crate::rtsp::RtspRequest;
@@ -116,6 +116,7 @@ struct CachedResponse {
 struct StockNegotiation {
     described: bool,
     ping_token: String,
+    connect_token: NonZeroU32,
 }
 
 pub struct MoonlightRtspSession {
@@ -144,9 +145,10 @@ impl MoonlightRtspSession {
 
     pub(crate) fn for_stock_client(
         session_id: String, media_ports: MoonlightMediaPorts, ping_token: String,
+        connect_token: NonZeroU32,
     ) -> Self {
         let mut session = Self::with_media_ports(session_id, media_ports);
-        session.stock = Some(StockNegotiation { described: false, ping_token });
+        session.stock = Some(StockNegotiation { described: false, ping_token, connect_token });
         session
     }
 
@@ -337,7 +339,9 @@ impl MoonlightRtspSession {
                 output.event = SessionEvent::TrackConfigured(track);
                 output.response.headers.push(("Session".into(), self.session_id.clone()));
                 output.response.headers.push(("Transport".into(), format!("server_port={}-{}", port.rtp(), port.rtcp())));
-                if track != MediaTrack::Control {
+                if track == MediaTrack::Control {
+                    output.response.headers.push(("X-SS-Connect-Data".into(), stock.connect_token.to_string()));
+                } else {
                     output.response.headers.push(("X-SS-Ping-Payload".into(), stock.ping_token.clone()));
                 }
             }

@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     http::HttpRequest,
+    moonlight_control::{ControlEndpoint, EndpointEvent},
     moonlight_discovery::{AppId, MoonlightDiscovery},
     moonlight_launch::MoonlightLaunchCrypto,
     moonlight_pairing::PairedClient,
@@ -60,7 +61,7 @@ struct Launch {
 struct LaunchMedia {
     video: ReservedUdpPortPair,
     audio: ReservedUdpPortPair,
-    control: ReservedUdpPortPair,
+    control: ControlEndpoint,
     ping_token: [u8; 16],
     video_peer: Option<SocketAddr>,
     audio_peer: Option<SocketAddr>,
@@ -70,7 +71,7 @@ impl LaunchMedia {
     fn bind(ip: IpAddr) -> io::Result<Self> {
         let video = ReservedUdpPortPair::bind(ip)?;
         let audio = ReservedUdpPortPair::bind(ip)?;
-        let control = ReservedUdpPortPair::bind(ip)?;
+        let control = ControlEndpoint::from_reserved(ReservedUdpPortPair::bind(ip)?)?;
         video.rtp_socket().set_nonblocking(true)?;
         audio.rtp_socket().set_nonblocking(true)?;
         let mut ping_token = [0; 16];
@@ -117,6 +118,20 @@ pub struct MediaPeer {
     pub app_id: AppId,
     pub track: MediaTrack,
     pub address: SocketAddr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlPeerState {
+    Connected,
+    Disconnected,
+}
+
+#[derive(Debug)]
+pub struct ControlPeer {
+    pub client_id: String,
+    pub app_id: AppId,
+    pub address: SocketAddr,
+    pub state: ControlPeerState,
 }
 
 #[derive(Debug)]
@@ -196,6 +211,7 @@ impl MoonlightLaunchBroker {
             return launch_failure(HttpStatus::ServiceUnavailable, 503);
         };
         let ping_token = String::from_utf8(media.ping_token.to_vec()).expect("alphanumeric ping token");
+        let connect_token = media.control.connect_token();
         let client_id = client.client_id().to_owned();
         let expires = Instant::now() + LAUNCH_LIFETIME;
         let session_id = format!("{:032x}", rand::random::<u128>());
@@ -205,7 +221,7 @@ impl MoonlightLaunchBroker {
             expires,
             state: Arc::new(Mutex::new(Launch {
                 client_id, app_id, key_id, expected_peer: normalize(peer.ip()), listener, cipher,
-                session: MoonlightRtspSession::for_stock_client(session_id, media.ports(), ping_token),
+                session: MoonlightRtspSession::for_stock_client(session_id, media.ports(), ping_token, connect_token),
                 media, expires,
             })),
         });
@@ -275,6 +291,33 @@ impl MoonlightLaunchBroker {
                     peers.push(MediaPeer { client_id: launch.client_id.clone(), app_id: launch.app_id, track, address });
                 }
             }
+        }
+        Ok(peers)
+    }
+
+    /// Service the reserved ENet sockets. Only admitted peers are reported to
+    /// the caller; this API does not dispatch Moonlight control or input payloads.
+    pub fn poll_control_peers(&self) -> Result<Vec<ControlPeer>, RtspConnectionError> {
+        let mut peers = Vec::new();
+        for slot in self.active_launches()? {
+            let mut launch = match slot.try_lock() {
+                Ok(launch) => launch,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(lock_error()),
+            };
+            if launch.expires <= Instant::now() || launch.session.state() == SessionState::Closed
+                || !launch.session.stock_track_is_configured(MediaTrack::Control)
+            {
+                continue;
+            }
+            let expected = launch.expected_peer;
+            let event = launch.media.control.poll(expected).map_err(RtspConnectionError::Io)?;
+            let (address, state) = match event {
+                Some(EndpointEvent::Admitted(address)) => (address, ControlPeerState::Connected),
+                Some(EndpointEvent::Disconnected(address)) => (address, ControlPeerState::Disconnected),
+                Some(EndpointEvent::Rejected) | None => continue,
+            };
+            peers.push(ControlPeer { client_id: launch.client_id.clone(), app_id: launch.app_id, address, state });
         }
         Ok(peers)
     }
@@ -428,6 +471,27 @@ mod tests {
         let audio_port = port(&audio);
         let video_port = port(&video);
         let control_port = port(&control);
+        let connect_data = header(&control, "X-SS-Connect-Data: ").parse::<u32>().unwrap();
+        assert_ne!(connect_data, 0);
+        let control_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let control_source = control_socket.local_addr().unwrap();
+        let mut control_client = rusty_enet::Host::new(control_socket, rusty_enet::HostSettings {
+            peer_limit: 1, channel_limit: 0x30, ..rusty_enet::HostSettings::default()
+        }).unwrap();
+        control_client.connect(SocketAddr::new(address.ip(), control_port), 0x30, connect_data).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let control_peers = loop {
+            let _ = control_client.service().unwrap();
+            let peers = broker.poll_control_peers().unwrap();
+            if !peers.is_empty() { break peers; }
+            assert!(Instant::now() < deadline, "ENet did not associate with the paired launch");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(control_peers.len(), 1);
+        assert_eq!(control_peers[0].client_id, "verified-phone");
+        assert_eq!(control_peers[0].app_id, app_id);
+        assert_eq!(control_peers[0].address, control_source);
+        assert_eq!(control_peers[0].state, ControlPeerState::Connected);
         assert!(audio_port != video_port && audio_port != control_port && video_port != control_port);
         for p in [audio_port, video_port, control_port] {
             assert!(std::net::UdpSocket::bind((address.ip(), p)).is_err());

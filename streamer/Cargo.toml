@@ -19,3 +19,4 @@ sha2 = "=0.10.9"
 zeroize = "=1.8.2"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 pem-rfc7468 = { version = "=0.7.0", features = ["alloc"] }
+rusty_enet = "=0.4.0"
