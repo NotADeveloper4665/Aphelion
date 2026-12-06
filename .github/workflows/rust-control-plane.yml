@@ -92,6 +92,8 @@ jobs:
           for mode in pattern virtual pattern-720p-remote gst-encoded-720p gst-encoded-xvfb; do
             timeout --kill-after=5s 75s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" "$mode"
           done
+      - name: Keep a damage-driven frame live and pick up new pixels
+        run: timeout --kill-after=3s 15s python3 streamer/tests/kwin_idle_frames.py
       - name: Exercise private KWin playback when a fake render node is available
         run: |
           set -euo pipefail

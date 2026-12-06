@@ -135,6 +135,8 @@ private desktop. KWin needs an accessible, working DRM render device. The script
 checks commands and fails without installing anything or starting a different
 desktop on error. The original Xvfb launcher remains available.
 
-KWin provides the selected private output as a PipeWire stream; Aphelion passes
-only encoded H.264 through the encoder pipe. GPU-native capture, zero-copy,
+KWin provides the selected private output as a damage-driven PipeWire stream.
+The private KDE graph repeats its latest real image when the desktop is idle
+and immediately accepts a replacement image. The other capture routes are
+unchanged. Aphelion passes only encoded H.264 through the encoder pipe. GPU-native capture, zero-copy,
 and latency comparisons are separate verification targets.

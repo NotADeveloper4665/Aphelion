@@ -71,7 +71,7 @@ impl GstEncoder {
         let common = ["videoconvert", self.plugin(), "h264parse"];
         let required: &[&str] = match input {
             GstInput::PipeWire(_) => &["pipewiresrc"],
-            GstInput::KwinPipeWire(_) => &["pipewiresrc", "videoscale", "videorate"],
+            GstInput::KwinPipeWire(_) => &["pipewiresrc", "videoscale", "imagefreeze"],
             GstInput::Xvfb(_) => &["ximagesrc", "videoscale", "videorate"],
         };
         for plugin in common.into_iter().chain(required.iter().copied()) {
@@ -107,7 +107,14 @@ fn pipeline(source: &GstInput, profile: EncoderConfig, encoder: GstEncoder) -> V
                 // DMA-BUF import or accept unknown GPU modifier layouts here.
                 args.extend(["video/x-raw", "!"].into_iter().map(str::to_owned));
             }
-            args.extend(["videoconvert", "!", "videoscale", "!", "videorate", "!"].into_iter().map(str::to_owned));
+            args.extend(["videoconvert", "!", "videoscale", "!"].into_iter().map(str::to_owned));
+            if matches!(source, GstInput::KwinPipeWire(_)) {
+                // KWin emits damage-driven frames. Keep the clock going using
+                // the latest real frame, without fabricating a startup image.
+                args.extend(["imagefreeze", "is-live=true", "allow-replace=true", "!"].into_iter().map(str::to_owned));
+            } else {
+                args.extend(["videorate", "!"].into_iter().map(str::to_owned));
+            }
             args.push(format!("video/x-raw,format=NV12,width={},height={},framerate={}/1",
                 profile.width, profile.height, profile.frames_per_second));
         }
@@ -227,6 +234,16 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "video/x-raw,format=NV12,width=1280,height=720,framerate=60/1"));
         assert!(!args.iter().any(|arg| arg.contains("pipewire") || arg == "ffmpeg"));
         assert_eq!(&args[args.len()-4..], &["!", "fdsink", "fd=1", "sync=false"]);
+    }
+
+    #[test]
+    fn kwin_repeats_the_latest_real_frame_without_altering_other_routes() {
+        let p = EncoderConfig { width: 1280, height: 720, frames_per_second: 60, bitrate_kbps: 8000 };
+        let args = pipeline(&GstInput::KwinPipeWire(42), p, GstEncoder::Nvenc);
+        assert!(args.windows(3).any(|w| w == ["imagefreeze", "is-live=true", "allow-replace=true"]));
+        assert!(!args.iter().any(|arg| arg == "videorate"));
+        let raw = pipeline(&GstInput::PipeWire(42), p, GstEncoder::Nvenc);
+        assert!(!raw.iter().any(|arg| arg == "imagefreeze"));
     }
 
     #[test]
