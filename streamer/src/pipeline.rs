@@ -449,6 +449,7 @@ fn send_unit_with_timing(
     } else { 0 };
     let is_idr = unit.nals.iter().any(|nal| nal.first().is_some_and(|header| *header & 0x1f == 5));
     let nals: Vec<&[u8]> = unit.nals.iter().map(Vec::as_slice).collect();
+    sender.note_frame_ready(frame_received_at);
     sender.send_access_unit(frame_index, timestamp_90khz, is_idr, latency_tenths_ms, &nals)
         .map_err(PipelineError::Sender)
 }

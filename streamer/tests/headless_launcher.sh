@@ -154,6 +154,9 @@ if [[ -n "$gpu_monitor" ]]; then
     cat "$dir/gpu-vram.log"
 fi
 if ((virtual)); then [[ ! -S /tmp/.X11-unix/X83 ]]; fi
+if [[ "${APHELION_FRAME_TIMING:-0}" == 1 ]]; then
+    python3 streamer/tests/frame_timing_summary.py "$dir/host.log" "$dir/client.log" 60
+fi
 grep -E '^(Stock Moonlight (delivered|received)|Soak )' "$dir/client.log"
 if [[ "$mode" == kde-audio ]]; then
     grep -Fxq 'Audio: private KDE stereo output (no host microphone)' "$dir/host.log"

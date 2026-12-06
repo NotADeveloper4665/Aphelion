@@ -202,6 +202,35 @@ fn wait_for_packet(now: Duration, due: Duration) {
     if !delay.is_zero() { thread::sleep(delay); }
 }
 
+const TIMING_SAMPLE_LIMIT: usize = 600;
+
+struct SenderTimingTrace {
+    base: Instant,
+    ready: Option<Instant>,
+    rows: Vec<(u32, bool, u64, u64, u64, u64, usize)>,
+}
+impl SenderTimingTrace {
+    fn from_env() -> Option<Self> {
+        (std::env::var("APHELION_FRAME_TIMING").as_deref() == Ok("1")).then(|| Self {
+            base: Instant::now(), ready: None, rows: Vec::with_capacity(TIMING_SAMPLE_LIMIT),
+        })
+    }
+    fn us(&self, instant: Instant) -> u64 {
+        instant.saturating_duration_since(self.base).as_micros() as u64
+    }
+}
+impl Drop for SenderTimingTrace {
+    fn drop(&mut self) {
+        if self.rows.is_empty() { return; }
+        let mut line = String::new();
+        use std::fmt::Write;
+        for &(frame, idr, ready, first, last, pack, packets) in &self.rows {
+            let _ = writeln!(line, "APHELION_FRAME_TIMING {frame} {} {ready} {first} {last} {pack} {packets}", u8::from(idr));
+        }
+        eprint!("{line}");
+    }
+}
+
 /// UDP delivery for already-negotiated video peer details. RTSP/UDP port negotiation
 /// remains the caller's responsibility; no media is sent over control IPC.
 pub struct MoonlightUdpSender {
@@ -211,6 +240,7 @@ pub struct MoonlightUdpSender {
     packetizer: MoonlightVideoPacketizer,
     cipher: Option<MoonlightVideoCipher>,
     pacing: Option<VideoPacing>,
+    timing: Option<SenderTimingTrace>,
 }
 
 impl MoonlightUdpSender {
@@ -220,7 +250,7 @@ impl MoonlightUdpSender {
         config: MoonlightVideoConfig,
         cipher: Option<MoonlightVideoCipher>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Self { socket: UdpSocket::bind(local)?, _rtcp_socket: None, destination, packetizer: MoonlightVideoPacketizer::new(config)?, cipher, pacing: None })
+        Ok(Self { socket: UdpSocket::bind(local)?, _rtcp_socket: None, destination, packetizer: MoonlightVideoPacketizer::new(config)?, cipher, pacing: None, timing: SenderTimingTrace::from_env() })
     }
 
     /// Build a sender using the exact reserved RTP port that the RTSP layer can
@@ -232,7 +262,7 @@ impl MoonlightUdpSender {
         cipher: Option<MoonlightVideoCipher>,
     ) -> Result<(Self, MediaPortPair), Box<dyn std::error::Error + Send + Sync>> {
         let (ports, socket, rtcp_socket) = pair.into_sockets();
-        let sender = Self { socket, _rtcp_socket: Some(rtcp_socket), destination, packetizer: MoonlightVideoPacketizer::new(config)?, cipher, pacing: None };
+        let sender = Self { socket, _rtcp_socket: Some(rtcp_socket), destination, packetizer: MoonlightVideoPacketizer::new(config)?, cipher, pacing: None, timing: SenderTimingTrace::from_env() };
         Ok((sender, ports))
     }
 
@@ -287,6 +317,10 @@ impl MoonlightUdpSender {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.socket.local_addr() }
 
+    pub(crate) fn note_frame_ready(&mut self, received_at: Instant) {
+        if let Some(trace) = &mut self.timing { trace.ready = Some(received_at); }
+    }
+
     pub fn send_access_unit(
         &mut self,
         frame_index: u32,
@@ -295,9 +329,13 @@ impl MoonlightUdpSender {
         processing_latency_tenths_ms: u16,
         nals: &[&[u8]],
     ) -> Result<MoonlightSendStats, MoonlightSendError> {
+        let tracing = self.timing.as_ref().is_some_and(|trace| trace.rows.len() < TIMING_SAMPLE_LIMIT);
+        let pack_start = tracing.then(Instant::now);
         let packets = self.packetizer.packetize(
             frame_index, timestamp_90khz, idr, processing_latency_tenths_ms, nals, self.cipher.as_mut(),
         ).map_err(MoonlightSendError::Packetize)?;
+        let packetize_us = pack_start.map(|start| start.elapsed().as_micros() as u64).unwrap_or(0);
+        let mut first_sent = None;
         let pacing = self.pacing.map(|pacing| pacing.frame(&packets));
         #[cfg(test)]
         let stagger = std::env::var_os("APHELION_TEST_STAGGER_SLICES").is_some() && idr;
@@ -321,8 +359,15 @@ impl MoonlightUdpSender {
             }
             let sent = self.socket.send_to(&packet, self.destination).map_err(MoonlightSendError::Io)?;
             if sent != packet.len() { return Err(MoonlightSendError::PartialDatagram { expected: packet.len(), sent }); }
+            if tracing && stats.packets == 0 { first_sent = Some(Instant::now()); }
             stats.packets += 1;
             stats.bytes += sent;
+        }
+        if let (Some(trace), Some(first)) = (&mut self.timing, first_sent) {
+            let ready = trace.ready.take().map(|at| trace.us(at)).unwrap_or(0);
+            let first = trace.us(first);
+            let last = trace.us(Instant::now());
+            trace.rows.push((frame_index, idr, ready, first, last, packetize_us, stats.packets));
         }
         Ok(stats)
     }

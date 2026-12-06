@@ -1,0 +1,49 @@
+"""Compare bounded host access-unit/UDP timing with the Moonlight callback cadence."""
+
+import math
+import statistics
+import sys
+from pathlib import Path
+
+
+def read_rows(path, tag, columns):
+    rows = {}
+    for line in Path(path).read_text(errors="replace").splitlines():
+        values = line.split()
+        if len(values) == columns + 1 and values[0] == tag:
+            frame, *record = map(int, values[1:])
+            if frame in rows:
+                raise RuntimeError(f"repeated frame {frame} in diagnostic trace")
+            rows[frame] = record
+    return rows
+
+
+def p95(values):
+    return sorted(values)[math.ceil(.95 * len(values)) - 1]
+
+
+def main(host_log, client_log, fps):
+    host = read_rows(host_log, "APHELION_FRAME_TIMING", 7)
+    client = read_rows(client_log, "APHELION_CLIENT_TIMING", 2)
+    common = sorted(host.keys() & client.keys())[12:]
+    pairs = [(a, b) for a, b in zip(common, common[1:]) if b == a + 1 and host[a][1] and host[b][1]]
+    if len(pairs) < 120:
+        raise RuntimeError(f"insufficient correlated host/client frame timings: {len(pairs)}")
+    target = 1_000_000 / fps
+    stages = [
+        ("encoded-ready", [host[b][1] - host[a][1] for a, b in pairs]),
+        ("first-UDP-send", [host[b][2] - host[a][2] for a, b in pairs]),
+        ("client-frame-ready", [client[b][0] - client[a][0] for a, b in pairs]),
+    ]
+    print(f"FRAME_TIMING {len(pairs)} consecutive pairs at {fps} fps")
+    for name, deltas in stages:
+        late = sum(d > target + 4000 for d in deltas)
+        jitter = p95([abs(d - target) for d in deltas])
+        print(f"FRAME_TIMING {name}: median gap={statistics.median(deltas)/1000:.2f} ms "
+              f"p95 absolute deviation={jitter/1000:.2f} ms gaps over target+4ms={late}")
+    print(f"FRAME_TIMING packetization p95={p95([host[b][4] for _, b in pairs])/1000:.2f} ms; "
+          f"first-to-last UDP send p95={p95([host[b][3]-host[b][2] for _, b in pairs])/1000:.2f} ms")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2], int(sys.argv[3]))

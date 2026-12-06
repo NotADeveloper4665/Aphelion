@@ -15,6 +15,9 @@
 static FILE *video, *recovery;
 static atomic_bool got_idr, requested_refresh, got_recovery, got_audio;
 static atomic_uint sustained_units, tone_windows;
+static int trace_arrival;
+static unsigned trace_count;
+static struct { unsigned frame; unsigned long long arrival; } arrivals[600];
 static unsigned soak_seconds;
 static int sustained_remote;
 static int require_tone;
@@ -41,6 +44,14 @@ static int write_idr(FILE *out, PDECODE_UNIT unit) {
 }
 
 static int submit_video(PDECODE_UNIT unit) {
+    if (trace_arrival && trace_count < sizeof(arrivals) / sizeof(arrivals[0])) {
+        struct timespec stamp;
+        if (clock_gettime(CLOCK_MONOTONIC, &stamp) == 0) {
+            arrivals[trace_count].frame = (unsigned)unit->frameNumber;
+            arrivals[trace_count].arrival = (unsigned long long)stamp.tv_sec * 1000000 + stamp.tv_nsec / 1000;
+            ++trace_count;
+        }
+    }
     if (!atomic_load(&got_idr)) {
         if (unit->frameType != FRAME_TYPE_IDR) return DR_OK;
         if (!write_idr(video, unit)) return DR_NEED_IDR;
@@ -143,6 +154,8 @@ int main(int argc, char **argv) {
     sustained_remote = require_tone || (argc == 5 && strcmp(argv[4], "--720p-remote") == 0);
     const int video_only = (sustained_remote && !require_tone) || (argc == 5 && strcmp(argv[4], "--video-only") == 0);
     if (argc != 4 && !video_only && !require_tone) return 2; // authenticated loopback RTSP URL and two output files
+    const char *trace_setting = getenv("APHELION_FRAME_TIMING");
+    trace_arrival = trace_setting && strcmp(trace_setting, "1") == 0;
     alarm(soak_seconds ? soak_seconds + 45 : 25);
     video = fopen(argv[2], "wb");
     if (!video) return 2;
@@ -211,6 +224,8 @@ int main(int argc, char **argv) {
             nanosleep(&sleep_interval, NULL);
     }
     LiStopConnection();
+    for (unsigned i = 0; i < trace_count; ++i)
+        fprintf(stderr, "APHELION_CLIENT_TIMING %u %llu\n", arrivals[i].frame, arrivals[i].arrival);
     if (tone_decoder) opus_decoder_destroy(tone_decoder);
     fclose(video);
     fclose(recovery);
