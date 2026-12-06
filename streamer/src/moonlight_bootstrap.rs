@@ -24,6 +24,7 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 struct SharedState {
     pairing: MoonlightPairingCoordinator,
     approvals: HashMap<String, ApprovalWaiters>,
+    stopping: bool,
 }
 struct ApprovalWaiters {
     count: usize,
@@ -54,7 +55,7 @@ impl MoonlightBootstrapService {
             listener,
             https_port,
             shared: Shared {
-                state: Mutex::new(SharedState { pairing, approvals: HashMap::new() }),
+                state: Mutex::new(SharedState { pairing, approvals: HashMap::new(), stopping: false }),
                 changed: Condvar::new(),
             },
         })
@@ -62,8 +63,21 @@ impl MoonlightBootstrapService {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.listener.local_addr() }
 
+    pub fn set_nonblocking_accept(&self, enabled: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(enabled)
+    }
+
+    /// Stop issuing approvals and wake held PIN requests during host shutdown.
+    pub fn shutdown(&self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.stopping = true;
+            self.shared.changed.notify_all();
+        }
+    }
+
     pub fn serve_once(&self, discovery: &MoonlightDiscovery) -> io::Result<SocketAddr> {
         let (mut socket, peer) = self.listener.accept()?;
+        socket.set_nonblocking(false)?;
         socket.set_write_timeout(Some(REQUEST_DEADLINE))?;
         let deadline = Instant::now() + REQUEST_DEADLINE;
         let mut decoder = HttpRequestDecoder::new();
@@ -101,7 +115,7 @@ impl MoonlightBootstrapService {
     /// operator UI can correct it without forcing the Moonlight client to start over.
     pub fn approve(&self, approval_id: &str, pin: &str) -> Result<(), PairingCoordinatorError> {
         let mut state = self.shared.state.lock().map_err(|_| PairingCoordinatorError::TooManyRequests)?;
-        if !state.approvals.get(approval_id).is_some_and(|waiters| waiters.response.is_none()) {
+        if state.stopping || !state.approvals.get(approval_id).is_some_and(|waiters| waiters.response.is_none()) {
             return Err(PairingCoordinatorError::UnknownApproval);
         }
         let response = state.pairing.approve(approval_id, pin)?;
@@ -124,6 +138,7 @@ impl MoonlightBootstrapService {
             let Ok(mut state) = self.shared.state.lock() else {
                 return xml_response(HttpStatus::InternalServerError, 500, "pairing state unavailable");
             };
+            if state.stopping { return xml_response(HttpStatus::ServiceUnavailable, 503, "host stopping"); }
             match state.pairing.handle_pair_query(query) {
                 Ok(PairingAction::Response(response)) => {
                     return HttpResponse::xml(http_status(response.status_code), response.xml);
@@ -150,6 +165,7 @@ impl MoonlightBootstrapService {
             return xml_response(HttpStatus::InternalServerError, 500, "pairing state unavailable");
         };
         let response = loop {
+            if state.stopping { break xml_response(HttpStatus::ServiceUnavailable, 503, "host stopping"); }
             if let Some(response) = state.approvals.get(&action).and_then(|waiters| waiters.response.clone()) {
                 break response;
             }

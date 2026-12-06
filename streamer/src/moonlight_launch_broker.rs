@@ -39,6 +39,7 @@ pub struct MoonlightLaunchBroker {
     local_ip: IpAddr,
     state: Mutex<BrokerState>,
     video_source: Option<VideoFactory>,
+    stopping: AtomicBool,
 }
 
 type RuntimeError = Box<dyn std::error::Error + Send + Sync>;
@@ -209,7 +210,7 @@ impl MoonlightLaunchBroker {
         if local_ip.is_unspecified() || local_ip.is_multicast() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "RTSP requires a concrete unicast address"));
         }
-        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None })
+        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, stopping: AtomicBool::new(false) })
     }
 
     /// Opt in for one desktop app and a node already authorized by the local UI.
@@ -228,6 +229,39 @@ impl MoonlightLaunchBroker {
             Ok(Box::new(source))
         }));
         Ok(self)
+    }
+
+    /// The supplied PipeWire remote is an existing portal grant, not a node ID
+    /// lookup. A connected remote is single-use; obtain a new grant to retry.
+    #[cfg(target_os = "linux")]
+    pub fn with_portal_pipewire_remote(
+        mut self, desktop_app: AppId, node_id: u32, remote: std::os::fd::OwnedFd,
+    ) -> io::Result<Self> {
+        if node_id == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "portal PipeWire node must be nonzero"));
+        }
+        let remote = Mutex::new(Some(remote));
+        self.video_source = Some(Box::new(move |app, profile| {
+            if app != desktop_app {
+                return Err(Box::new(io::Error::new(io::ErrorKind::NotFound, "app has no portal grant")));
+            }
+            let remote = remote.lock().map_err(|_| io::Error::other("portal grant unavailable"))?.take()
+                .ok_or_else(|| io::Error::other("portal remote already used; acquire a fresh grant"))?;
+            let source = PipeWireCapture::spawn_with_portal_remote(CaptureConfig {
+                node_id, width: profile.width, height: profile.height, frames_per_second: profile.frames_per_second,
+            }, remote)?;
+            Ok(Box::new(source))
+        }));
+        Ok(self)
+    }
+
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Ok(mut state) = self.state.lock() {
+            for slot in state.launches.drain(..) {
+                slot.lifecycle.stopped.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub(crate) fn launch(
@@ -266,6 +300,9 @@ impl MoonlightLaunchBroker {
             return launch_failure(HttpStatus::InternalServerError, 500);
         };
         let now = Instant::now();
+        if self.stopping.load(Ordering::Acquire) {
+            return launch_failure(HttpStatus::ServiceUnavailable, 503);
+        }
         state.launches.retain(|lease| lease.lifecycle.live(now, lease.expires));
         if state.used_keys.contains(&key_hash) {
             return launch_failure(HttpStatus::BadRequest, 400);

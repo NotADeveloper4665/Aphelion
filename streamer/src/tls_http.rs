@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -156,6 +156,10 @@ impl PairedTlsHttpListener {
         self.listener.local_addr()
     }
 
+    pub fn set_nonblocking_accept(&self, enabled: bool) -> io::Result<()> {
+        self.listener.listener.set_nonblocking(enabled)
+    }
+
     pub fn serve_once(
         &self,
         handler: impl FnOnce(HttpRequest, PairedClient, SocketAddr) -> HttpResponse,
@@ -266,10 +270,11 @@ impl TlsHttpListener {
         handler: impl FnOnce(HttpRequest, &ServerConnection, SocketAddr) -> Result<HttpResponse, TlsHttpError>,
     ) -> Result<SocketAddr, TlsHttpError> {
         let (socket, peer) = self.listener.accept()?;
-        socket.set_read_timeout(Some(HTTP_SOCKET_TIMEOUT))?;
-        socket.set_write_timeout(Some(HTTP_SOCKET_TIMEOUT))?;
+        socket.set_nonblocking(false)?;
         let connection = ServerConnection::new(self.config.clone()).map_err(TlsHttpError::Tls)?;
-        let mut stream = StreamOwned::new(connection, socket);
+        let mut stream = StreamOwned::new(connection, DeadlineSocket {
+            socket, deadline: Instant::now() + HTTP_SOCKET_TIMEOUT,
+        });
         let mut decoder = HttpRequestDecoder::new();
         let mut input = [0_u8; 4096];
         let request = loop {
@@ -287,6 +292,32 @@ impl TlsHttpListener {
         let _ = stream.conn.complete_io(&mut stream.sock);
         Ok(peer)
     }
+}
+struct DeadlineSocket {
+    socket: TcpStream,
+    deadline: Instant,
+}
+impl DeadlineSocket {
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTPS request deadline expired"));
+        }
+        Ok(remaining)
+    }
+}
+impl Read for DeadlineSocket {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        self.socket.read(bytes)
+    }
+}
+impl Write for DeadlineSocket {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        self.socket.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.socket.flush() }
 }
 fn map_io(error: io::Error) -> TlsHttpError {
     if error.kind() == io::ErrorKind::InvalidData {

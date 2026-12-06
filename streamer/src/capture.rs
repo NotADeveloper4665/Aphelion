@@ -13,7 +13,7 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use std::{os::fd::AsFd, time::Duration};
+use std::{os::fd::{AsFd, OwnedFd}, time::Duration};
 
 const CAPTURE_QUEUE_DEPTH: usize = 2;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
@@ -176,10 +176,23 @@ impl PipeWireCapture {
 
     /// Explicit executable path is exposed for packaging and controlled test harnesses.
     pub fn spawn_with_program(config: CaptureConfig, program: &str) -> Result<Self, CaptureError> {
+        Self::spawn_command(config, program, Stdio::null(), false)
+    }
+
+    /// Use the exact restricted PipeWire remote already granted by the desktop
+    /// portal. Stdin carries the descriptor to GStreamer without a pre-exec hook.
+    #[cfg(target_os = "linux")]
+    pub fn spawn_with_portal_remote(config: CaptureConfig, remote: OwnedFd) -> Result<Self, CaptureError> {
+        Self::spawn_command(config, "gst-launch-1.0", Stdio::from(remote), true)
+    }
+
+    fn spawn_command(config: CaptureConfig, program: &str, stdin: Stdio, portal_remote: bool) -> Result<Self, CaptureError> {
         let frame_bytes = config.frame_bytes()?;
+        let mut args = gstreamer_args(config);
+        if portal_remote { args.insert(3, "fd=0".into()); }
         let mut child = Command::new(program)
-            .args(gstreamer_args(config))
-            .stdin(Stdio::null())
+            .args(args)
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

@@ -1,0 +1,202 @@
+//! Opt-in Linux host for the experimental Aphelion video stack.
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("aphelion-video-host is available only on Linux");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    if let Err(error) = linux::run() {
+        eprintln!("aphelion-video-host: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::{
+        collections::HashSet, error::Error, fs, io::{self, BufRead, Write},
+        net::{IpAddr, SocketAddr}, os::fd::{FromRawFd, OwnedFd},
+        path::Path, sync::{atomic::{AtomicBool, Ordering}, Arc},
+        thread::{self, JoinHandle}, time::Duration,
+    };
+    use aphelion_streamer::{
+        moonlight_bootstrap::MoonlightBootstrapService,
+        moonlight_discovery::{AppId, DiscoveryApp, MoonlightDiscovery},
+        moonlight_launch_broker::{MoonlightLaunchBroker, StockVideoSession},
+        moonlight_pairing_coordinator::MoonlightPairingCoordinator,
+        moonlight_pairing_store::MoonlightPairingStore,
+        tls_http::{server_tls_config, PairedTlsHttpListener, TlsHttpError},
+    };
+    use nix::fcntl::{fcntl, FcntlArg};
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
+
+    type ErrorBox = Box<dyn Error + Send + Sync>;
+    const USAGE: &str = concat!(
+        "aphelion-video-host init STATE_DIR CERT.der KEY.pkcs8.der\n",
+        "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD]\n",
+        "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
+        "Video only. Add the bound host manually in Moonlight; no mDNS, audio, or input."
+    );
+    const IDLE: Duration = Duration::from_millis(4);
+
+    pub fn run() -> Result<(), ErrorBox> {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        match args.as_slice() {
+            [flag] if flag == "--help" || flag == "-h" => { println!("{USAGE}"); Ok(()) }
+            [cmd, state, cert, key] if cmd == "init" => initialize(state.as_ref(), cert.as_ref(), key.as_ref()),
+            [cmd, state, ip, http, https, node, tail @ ..] if cmd == "serve" && tail.len() <= 1 => {
+                let remote = tail.first().map(|fd| inherited_portal_remote(fd)).transpose()?;
+                serve(state.as_ref(), ip.parse()?, http.parse()?, https.parse()?, node.parse()?, remote)
+            }
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
+        }
+    }
+
+    fn initialize(state: &Path, cert: &Path, key: &Path) -> Result<(), ErrorBox> {
+        let store = MoonlightPairingStore::open(state)?;
+        if store.load_server_identity()?.is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "host identity already exists").into());
+        }
+        let cert = fs::read(cert)?;
+        let key = Zeroizing::new(fs::read(key)?);
+        server_tls_config(&cert, &key)?;
+        store.save_server_identity(&cert, &key)?;
+        Ok(())
+    }
+
+    fn inherited_portal_remote(value: &str) -> Result<OwnedFd, ErrorBox> {
+        let fd = value.parse::<i32>()?;
+        if fd < 3 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "portal FD must be inherited on descriptor 3 or higher").into());
+        }
+        let copied = fcntl(fd, FcntlArg::F_DUPFD_CLOEXEC(3))?;
+        // F_DUPFD_CLOEXEC returned a new descriptor owned by this process.
+        let remote = unsafe { OwnedFd::from_raw_fd(copied) };
+        // The descriptor was explicitly transferred to this executable. Do not
+        // leak the original inheritable handle to the encoder or other children.
+        nix::unistd::close(fd)?;
+        Ok(remote)
+    }
+
+    fn serve(
+        state: &Path, ip: IpAddr, http: u16, https: u16, node: u32, remote: Option<OwnedFd>,
+    ) -> Result<(), ErrorBox> {
+        let store = MoonlightPairingStore::open(state)?;
+        let identity = store.load_server_identity()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run init to create the host identity"))?;
+        let host_id = u128::from_be_bytes(Sha256::digest(&identity.certificate_der)[..16].try_into().unwrap());
+        let desktop = AppId::new(1).expect("positive desktop ID");
+        let discovery = Arc::new(MoonlightDiscovery::new(
+            host_id, "Aphelion Rust Video".into(), vec![DiscoveryApp { id: desktop, title: "Desktop (video only)".into() }],
+        )?);
+        let broker = MoonlightLaunchBroker::new(ip)?;
+        let broker = Arc::new(match remote {
+            Some(remote) => broker.with_portal_pipewire_remote(desktop, node, remote)?,
+            None => broker.with_authorized_pipewire(desktop, node)?,
+        });
+        let paired = Arc::new(PairedTlsHttpListener::bind(
+            SocketAddr::new(ip, https), &identity.certificate_der, identity.private_key_pkcs8_der(),
+            MoonlightPairingStore::open(state)?,
+        )?);
+        let bootstrap = Arc::new(MoonlightBootstrapService::bind(
+            SocketAddr::new(ip, http), &paired, MoonlightPairingCoordinator::open(store)?,
+        )?);
+        paired.set_nonblocking_accept(true)?;
+        bootstrap.set_nonblocking_accept(true)?;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let signal = stopping.clone();
+        ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+
+        let mut listeners = Vec::new();
+        // A held PIN exchange does not monopolize bootstrap discovery. These
+        // are finite workers, with bounded per-connection handshake deadlines.
+        for _ in 0..4 {
+            let (service, discovery, stop) = (bootstrap.clone(), discovery.clone(), stopping.clone());
+            listeners.push(thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if service.serve_once(&discovery).is_err() { thread::sleep(IDLE); }
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let (listener, discovery, broker, stop) = (paired.clone(), discovery.clone(), broker.clone(), stopping.clone());
+            listeners.push(thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if let Err(error) = discovery.serve_with_launch_once(&listener, &broker, || None) {
+                        if matches!(error, TlsHttpError::Io(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                            thread::sleep(IDLE);
+                        }
+                    }
+                }
+            }));
+        }
+        let (service, stop) = (bootstrap.clone(), stopping.clone());
+        thread::spawn(move || {
+            for line in io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                let line = Zeroizing::new(line);
+                let words: Vec<_> = line.split_ascii_whitespace().collect();
+                match words.as_slice() {
+                    ["approve", id, pin] => match service.approve(id, pin) {
+                        Ok(()) => println!("APPROVED {id}"),
+                        Err(error) => eprintln!("PIN approval rejected: {error}"),
+                    },
+                    ["stop"] => break,
+                    _ => eprintln!("Use approve APPROVAL_ID PIN or stop."),
+                }
+            }
+            stop.store(true, Ordering::Release);
+        });
+        println!("READY http={} https={}", bootstrap.local_addr()?, paired.local_addr()?);
+        io::stdout().flush()?;
+
+        let mut announced = HashSet::new();
+        let mut videos: Vec<JoinHandle<()>> = Vec::new();
+        while !stopping.load(Ordering::Acquire) {
+            if let Ok(pending) = bootstrap.pending_requests() {
+                announced.retain(|id| pending.iter().any(|summary| &summary.approval_id == id));
+                for item in pending {
+                    if announced.insert(item.approval_id.clone()) {
+                        println!("PAIR {}", item.approval_id);
+                    }
+                }
+            }
+            if let Ok(Some(transaction)) = broker.poll_rtsp() {
+                if let Some(error) = transaction.video_prepare_error {
+                    eprintln!("Video preparation failed: {error}");
+                }
+            }
+            let _ = broker.poll_control_peers();
+            let _ = broker.poll_media_peers();
+            if let Ok(Some(video)) = broker.take_ready_video() {
+                videos.push(thread::spawn(move || run_video(video)));
+            }
+            let mut i = 0;
+            while i < videos.len() {
+                if videos[i].is_finished() {
+                    let _ = videos.swap_remove(i).join();
+                } else {
+                    i += 1;
+                }
+            }
+            thread::sleep(IDLE);
+        }
+        bootstrap.shutdown();
+        broker.shutdown();
+        for task in listeners.into_iter().chain(videos) { let _ = task.join(); }
+        Ok(())
+    }
+
+    fn run_video(mut video: StockVideoSession) {
+        loop {
+            match video.pump_once() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => { eprintln!("Video worker stopped: {error}"); break; }
+            }
+        }
+    }
+}
