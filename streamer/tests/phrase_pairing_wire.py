@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="aphelion-phrase-") as directory:
                 fields = (nonce, common["uniqueid"].encode(), hashlib.sha256(client_pem).digest())
                 expected = b"Syzygy pairing v1" + b"".join(struct.pack(">I", len(x)) + x for x in fields)
                 assert hmac.compare_digest(expected, bytes.fromhex(tree.findtext("authmessage")))
-                return expected, bytes.fromhex(tree.findtext("plaincert"))
+                return expected, bytes.fromhex(tree.findtext("plaincert")), nonce
 
             def signature(message):
                 return subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", keyfile],
@@ -83,18 +83,31 @@ with tempfile.TemporaryDirectory(prefix="aphelion-phrase-") as directory:
                 return call("pair", syzygyphase="response", syzygyproof=proof,
                             clientsignature=signature_value, **common)
 
-            bad_message, _ = challenge()
+            bad_message, _, _ = challenge()
             assert respond("00" * 32, signature(bad_message))[0] == 403
             assert respond(hmac.new(key, bad_message, "sha256").hexdigest(), signature(bad_message))[0] == 403
-            message, _ = challenge()
+            message, _, _ = challenge()
             assert respond(hmac.new(key, message, "sha256").hexdigest(), signature(bad_message))[0] == 403
             assert not list((state / "clients").glob("*.client"))
 
-            message, server_pem = challenge()
-            code, result = respond(hmac.new(key, message, "sha256").hexdigest(), signature(message))
-            assert code == 200 and result.findtext("paired") == "1"
+            message, server_pem, nonce = challenge()
+            proof = hmac.new(key, message, "sha256").hexdigest()
             expected = hmac.new(key, b"Syzygy server confirmation v1" + message
                                 + hashlib.sha256(server_pem).digest(), "sha256").hexdigest()
+            classpath = os.environ.get("OCCULTATION_PAIRING_CLASSPATH")
+            if classpath:
+                packet = "\n".join((phrase.decode(), common["uniqueid"], nonce.hex(),
+                                    client_pem.hex(), server_pem.hex())) + "\n"
+                client_message, client_proof, client_confirmation = subprocess.check_output(
+                    ["java", "-cp", classpath, "OccultationPhraseProof"],
+                    input=packet, text=True, timeout=10,
+                ).splitlines()
+                assert bytes.fromhex(client_message) == message
+                assert hmac.compare_digest(client_proof, proof)
+                assert hmac.compare_digest(client_confirmation, expected)
+                proof, expected = client_proof, client_confirmation
+            code, result = respond(proof, signature(message))
+            assert code == 200 and result.findtext("paired") == "1"
             assert hmac.compare_digest(expected, result.findtext("serverproof"))
             assert respond(hmac.new(key, message, "sha256").hexdigest(), signature(message))[0] == 403
             assert len(list((state / "clients").glob("*.client"))) == 1

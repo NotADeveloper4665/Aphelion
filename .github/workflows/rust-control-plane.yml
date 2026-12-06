@@ -23,6 +23,28 @@ jobs:
 
       - name: Verify opt-in Syzygy phrase proof and authenticated TLS
         run: timeout --kill-after=5s 75s python3 streamer/tests/phrase_pairing_wire.py
+      - name: Check out the Occultation pairing implementation
+        uses: actions/checkout@v4
+        with:
+          repository: NotADeveloper4665/Occultation
+          ref: 83e000223876436eed46da7a797bd1f298a2ec2d
+          path: _occultation_pairing
+          persist-credentials: false
+      - name: Verify pairing with Occultation's actual SyzygyPairing class
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/aphelion-occultation-pairing"
+          mkdir -p "$dir/classes"
+          url="https://repo.maven.apache.org/maven2/org/bouncycastle/bcprov-jdk18on/1.81/bcprov-jdk18on-1.81.jar"
+          checksum="$(curl -fsS --retry 2 "$url.sha1" | awk '{print $1}')"
+          [[ "$checksum" =~ ^[[:xdigit:]]{40}$ ]]
+          curl -fsS --retry 2 "$url" -o "$dir/bcprov.jar"
+          printf '%s  %s\n' "$checksum" "$dir/bcprov.jar" | sha1sum --check --status
+          javac -cp "$dir/bcprov.jar" -d "$dir/classes" \
+            _occultation_pairing/app/src/main/java/com/limelight/nvstream/http/SyzygyPairing.java \
+            streamer/tests/OccultationPhraseProof.java
+          OCCULTATION_PAIRING_CLASSPATH="$dir/classes:$dir/bcprov.jar" \
+            timeout --kill-after=5s 75s python3 streamer/tests/phrase_pairing_wire.py
       - name: Check out the pinned Moonlight FEC reference
         uses: actions/checkout@v4
         with:
