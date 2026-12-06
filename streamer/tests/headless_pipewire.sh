@@ -78,6 +78,7 @@ openssl pkey -inform DER -in "$fixtures/client-key.der" -out "$dir/client-key.pe
 pin="sha256//$(openssl x509 -inform DER -in "$fixtures/server-cert.der" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)"
 mkfifo "$dir/terminal"
 exec 9<>"$dir/terminal"
+: >"$dir/host.log"
 APHELION_WORKER_KIND=native APHELION_NATIVE_ARGS="$(jq -cn --arg state "$host_state" --arg node "$node" '["serve",$state,"127.0.0.1","0","0",$node]')" \
     "$target/supervisor" --serve <&9 >"$dir/host.log" 2>&1 &
 supervisor=$!
