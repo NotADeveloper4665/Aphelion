@@ -15,6 +15,7 @@ use crate::{
     moonlight_session::{MediaPortPair, MediaTrack, MoonlightRtspSession},
     moonlight_launch::NegotiatedMoonlightCiphers,
     encoder::EncoderConfig,
+    gst_encoded_video::{GstEncodedVideo, GstEncoder},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub struct PipelineHealth {
 pub enum PipelineError {
     Capture(CaptureError),
     Encoder(EncoderError),
+    EncodedSource(std::io::Error),
     Sender(MoonlightSendError),
     MissingCaptureTimestamp,
     ConfigurationMismatch,
@@ -55,6 +57,7 @@ impl std::fmt::Display for PipelineError {
         match self {
             Self::Capture(error) => write!(f, "capture failed: {error}"),
             Self::Encoder(error) => write!(f, "encoding failed: {error}"),
+            Self::EncodedSource(error) => write!(f, "encoded capture failed: {error}"),
             Self::Sender(error) => write!(f, "video send failed: {error}"),
             Self::MissingCaptureTimestamp => f.write_str("encoder output has no capture timestamp"),
             Self::ConfigurationMismatch => f.write_str("capture and encoder dimensions do not match"),
@@ -117,6 +120,86 @@ impl<S: FrameSource> PreparedStockVideo<S> {
         pipeline.health.captured_frames = 2;
         pipeline.latest_frame_received_at = Some(self.latest_captured);
         Ok(pipeline)
+    }
+}
+
+/// Preflights an already encoded PipeWire source before the existing PLAY path.
+pub(crate) struct PreparedEncodedStockVideo {
+    source: GstEncodedVideo,
+    initial_idr: EncodedAccessUnit,
+    config: MoonlightVideoConfig,
+    bitrate_kbps: u32,
+    fps: u32,
+}
+
+impl PreparedEncodedStockVideo {
+    pub(crate) fn prepare(node: u32, profile: &MoonlightStreamProfile, backend: GstEncoder)
+        -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    {
+        if profile.codec != VideoCodec::H264 || profile.video_encryption_enabled() {
+            return Err(Box::new(PipelineError::SessionNotReady("stock runtime supports unencrypted H.264 video only")));
+        }
+        let config = MoonlightVideoConfig { fec_percentage: 20, ..MoonlightVideoConfig::default() }
+            .apply_session_profile(profile, true)?;
+        let mut source = GstEncodedVideo::spawn(node, EncoderConfig {
+            width: profile.width, height: profile.height, frames_per_second: profile.frames_per_second,
+            bitrate_kbps: profile.bitrate_kbps,
+        }, backend).map_err(PipelineError::EncodedSource)?;
+        let initial_idr = source.next().map_err(PipelineError::EncodedSource)?;
+        let kind = |kind| initial_idr.nals.iter().any(|nal| nal.first().is_some_and(|header| header & 31 == kind));
+        if ![9, 7, 8, 5].into_iter().all(kind) {
+            return Err(Box::new(PipelineError::EncodedSource(std::io::Error::new(
+                std::io::ErrorKind::InvalidData, "first encoded unit needs AUD, SPS, PPS and IDR",
+            ))));
+        }
+        Ok(Self { source, initial_idr, config, fps: profile.frames_per_second, bitrate_kbps: profile.bitrate_kbps })
+    }
+
+    pub(crate) fn attach(self, reserved: ReservedUdpPortPair, peer: SocketAddr)
+        -> Result<EncodedStockVideo, Box<dyn std::error::Error + Send + Sync>>
+    {
+        let sender = MoonlightUdpSender::bind_for_observed_peer(reserved, peer, self.config, self.bitrate_kbps, self.fps)?;
+        Ok(EncodedStockVideo {
+            source: self.source, stream_epoch: self.initial_idr.received_at.ok_or(PipelineError::MissingCaptureTimestamp)?,
+            initial_idr: Some(self.initial_idr), sender, next_frame_index: 1, health: PipelineHealth::default(),
+        })
+    }
+}
+
+pub(crate) struct EncodedStockVideo {
+    source: GstEncodedVideo,
+    initial_idr: Option<EncodedAccessUnit>,
+    sender: MoonlightUdpSender,
+    stream_epoch: Instant,
+    next_frame_index: u32,
+    health: PipelineHealth,
+}
+
+impl EncodedStockVideo {
+    pub(crate) fn health(&self) -> PipelineHealth { self.health }
+
+    pub(crate) fn pump_once(&mut self) -> Result<PipelineStep, PipelineError> {
+        let unit = match self.initial_idr.take() {
+            Some(unit) => unit,
+            None => self.source.next().map_err(|error| {
+                self.health.encoder_failures = self.health.encoder_failures.saturating_add(1);
+                PipelineError::EncodedSource(error)
+            })?,
+        };
+        let frame_index = self.next_frame_index;
+        let stats = send_unit_with_timing(&mut self.sender, self.stream_epoch, frame_index, unit, false)
+            .map_err(|error| {
+                if matches!(&error, PipelineError::Sender(_)) {
+                    self.health.send_failures = self.health.send_failures.saturating_add(1);
+                }
+                error
+            })?;
+        self.health.sent_frames = self.health.sent_frames.saturating_add(1);
+        self.health.packets_sent = self.health.packets_sent.saturating_add(stats.packets as u64);
+        self.health.bytes_sent = self.health.bytes_sent.saturating_add(stats.bytes as u64);
+        self.health.last_frame_index = Some(frame_index);
+        self.next_frame_index = self.next_frame_index.wrapping_add(1);
+        Ok(PipelineStep::Sent { frame_index, stats })
     }
 }
 
@@ -350,11 +433,20 @@ fn send_unit(
     frame_index: u32,
     unit: EncodedAccessUnit,
 ) -> Result<MoonlightSendStats, PipelineError> {
+    send_unit_with_timing(sender, stream_epoch, frame_index, unit, true)
+}
+
+fn send_unit_with_timing(
+    sender: &mut MoonlightUdpSender, stream_epoch: Instant, frame_index: u32,
+    unit: EncodedAccessUnit, has_raw_capture_timing: bool,
+) -> Result<MoonlightSendStats, PipelineError> {
     let frame_received_at = unit.received_at.ok_or(PipelineError::MissingCaptureTimestamp)?;
     let elapsed = frame_received_at.saturating_duration_since(stream_epoch);
     let timestamp_90khz = (elapsed.as_nanos().saturating_mul(90_000) / 1_000_000_000) as u32;
     let processing_latency = Instant::now().saturating_duration_since(frame_received_at);
-    let latency_tenths_ms = (processing_latency.as_micros() / 100).min(u16::MAX as u128) as u16;
+    let latency_tenths_ms = if has_raw_capture_timing {
+        (processing_latency.as_micros() / 100).min(u16::MAX as u128) as u16
+    } else { 0 };
     let is_idr = unit.nals.iter().any(|nal| nal.first().is_some_and(|header| *header & 0x1f == 5));
     let nals: Vec<&[u8]> = unit.nals.iter().map(Vec::as_slice).collect();
     sender.send_access_unit(frame_index, timestamp_90khz, is_idr, latency_tenths_ms, &nals)

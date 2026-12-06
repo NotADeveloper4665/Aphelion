@@ -33,6 +33,7 @@ mod linux {
     };
     use aphelion_streamer::{
         encoder::H264Backend,
+        gst_encoded_video::GstEncoder,
         moonlight_bootstrap::MoonlightBootstrapService,
         moonlight_discovery::{AppId, DiscoveryApp, MoonlightDiscovery},
         moonlight_launch_broker::{MoonlightLaunchBroker, StockAudioSession},
@@ -53,7 +54,7 @@ mod linux {
         "aphelion-video-host probe-nvenc\n",
         "aphelion-video-host pair-phrase STATE_DIR\n",
         "aphelion-video-host probe-dmabuf-nvenc\n",
-        "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=nvenc] [--phrase-pair]\n",
+        "aphelion-video-host serve STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT NODE_ID [INHERITED_PORTAL_FD] [--encoder=software|nvenc|gst-nvenc|gst-x264] [--phrase-pair]\n",
         "aphelion-video-host serve-portal STATE_DIR BIND_IP HTTP_PORT HTTPS_PORT [--audio-pulse SOURCE] [--input] [--encoder=nvenc] [--phrase-pair]\n",
         "Local stdin commands: approve APPROVAL_ID PIN, stop. EOF also stops the host.\n",
         "Discovery is off unless --mdns-interface=IFNAME selects the private IPv4 LAN for the bound listeners.\n",
@@ -70,11 +71,16 @@ mod linux {
         let phrase_pairing = count == 1;
         if phrase_pairing { args.retain(|arg| arg != "--phrase-pair"); }
         let requested: Vec<_> = args.iter().filter_map(|arg| arg.strip_prefix("--encoder=")).collect();
-        let video_encoder = match requested.as_slice() {
-            [] | ["software"] => H264Backend::Software,
-            ["nvenc"] => H264Backend::Nvenc,
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose one of --encoder=software or --encoder=nvenc").into()),
+        let (video_encoder, gst_encoder) = match requested.as_slice() {
+            [] | ["software"] => (H264Backend::Software, None),
+            ["nvenc"] => (H264Backend::Nvenc, None),
+            ["gst-nvenc"] => (H264Backend::Software, Some(GstEncoder::Nvenc)),
+            ["gst-x264"] => (H264Backend::Software, Some(GstEncoder::X264)),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose one encoder: software, nvenc, gst-nvenc, or gst-x264").into()),
         };
+        if gst_encoder.is_some() && args.first().map(String::as_str) != Some("serve") {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the encoded GStreamer path requires an explicitly provided headless node").into());
+        }
         if !requested.is_empty() {
             if !matches!(args.first().map(String::as_str), Some("serve" | "serve-portal")) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--encoder is only valid for serving").into());
@@ -119,13 +125,20 @@ mod linux {
             [cmd, state, ip, http, https, node, tail @ ..] if cmd == "serve" && tail.len() <= 1 => {
                 let ip = ip.parse()?;
                 let discovery = mdns_interface.map(|name| Scope::new(name, ip)).transpose()?;
-                check_encoder(video_encoder)?;
+                if let Some(encoder) = gst_encoder {
+                    if !tail.is_empty() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the encoded GStreamer path is not enabled for a portal source").into());
+                    }
+                    encoder.validate_plugins()?;
+                } else { check_encoder(video_encoder)?; }
                 let remote = tail.first().map(|fd| inherited_portal_remote(fd)).transpose()?;
                 let node = node.parse()?;
                 serve(state.as_ref(), ip, http.parse()?, https.parse()?, stop_flag()?, audio, video_encoder, phrase_pairing, discovery,
-                    move |broker, desktop| match remote {
-                        Some(remote) => broker.with_portal_pipewire_remote(desktop, node, remote),
-                        None => broker.with_authorized_pipewire(desktop, node),
+                    move |broker, desktop| match (gst_encoder, remote) {
+                        (Some(encoder), None) => broker.with_headless_pipewire_encoder(desktop, node, encoder),
+                        (None, Some(remote)) => broker.with_portal_pipewire_remote(desktop, node, remote),
+                        (None, None) => broker.with_authorized_pipewire(desktop, node),
+                        (Some(_), Some(_)) => Err(io::Error::new(io::ErrorKind::InvalidInput, "one capture route is required")),
                     },
                 )
             }

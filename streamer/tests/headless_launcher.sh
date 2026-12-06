@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && $# == 2 ]] || exit 2
 client=$1 mode=$2
-[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote ]] || exit 2
+[[ "$mode" == pattern || "$mode" == virtual || "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p ]] || exit 2
 dir="$(mktemp -d "${RUNNER_TEMP:?}/aphelion-headless.XXXXXX")"
 launcher=
 cleanup() {
@@ -28,10 +28,11 @@ state="$dir/state"
 mkfifo "$dir/stdin"
 exec 9<>"$dir/stdin"
 width=640 height=360 client_mode=--video-only
-if [[ "$mode" == pattern-720p-remote ]]; then
+if [[ "$mode" == pattern-720p-remote || "$mode" == gst-encoded-720p ]]; then
     width=1280 height=720 client_mode=--720p-remote
 fi
 args=(--state "$state" --size "${width}x${height}" --fps 60 --http 0 --https 0)
+if [[ "$mode" == gst-encoded-720p ]]; then args+=(--gst-x264); fi
 if [[ "$mode" != virtual ]]; then
     args+=(--test-pattern)
 else

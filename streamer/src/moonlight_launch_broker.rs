@@ -26,7 +26,8 @@ use crate::{
     moonlight_pairing::PairedClient,
     moonlight_rtsp_crypto::MoonlightRtspCipher,
     moonlight_sdp::MoonlightStreamProfile,
-    pipeline::{PipelineError, PipelineHealth, PipelineStep, PreparedStockVideo, SoftwareVideoPipeline},
+    gst_encoded_video::GstEncoder,
+    pipeline::{EncodedStockVideo, PipelineError, PipelineHealth, PipelineStep, PreparedEncodedStockVideo, PreparedStockVideo, SoftwareVideoPipeline},
     moonlight_session::{MediaTrack, MoonlightMediaPorts, MoonlightRtspSession, SessionEvent, SessionState},
     moonlight_video::ReservedUdpPortPair,
     rtsp_connection::{serve_encrypted_rtsp_transaction, RtspConnectionError},
@@ -43,6 +44,7 @@ pub struct MoonlightLaunchBroker {
     local_ip: IpAddr,
     state: Mutex<BrokerState>,
     video_source: Option<VideoFactory>,
+    headless_encoder: Option<(AppId, u32, GstEncoder)>,
     video_encoder: H264Backend,
     audio_source: Option<AudioFactory>,
     input: Option<InputDispatcher>,
@@ -109,12 +111,38 @@ impl PlaybackLease {
     }
 }
 
+enum PreparedVideoLane {
+    Raw(PreparedStockVideo<RuntimeSource>),
+    Encoded(PreparedEncodedStockVideo),
+}
+impl PreparedVideoLane {
+    fn attach(self, reserved: ReservedUdpPortPair, peer: SocketAddr) -> Result<VideoLane, RuntimeError> {
+        match self {
+            Self::Raw(prepared) => prepared.attach(reserved, peer).map(VideoLane::Raw),
+            Self::Encoded(prepared) => prepared.attach(reserved, peer).map(VideoLane::Encoded),
+        }
+    }
+}
+
+enum VideoLane {
+    Raw(SoftwareVideoPipeline<RuntimeSource>),
+    Encoded(EncodedStockVideo),
+}
+impl VideoLane {
+    fn health(&self) -> PipelineHealth {
+        match self { Self::Raw(worker) => worker.health(), Self::Encoded(worker) => worker.health() }
+    }
+    fn pump_once(&mut self) -> Result<PipelineStep, PipelineError> {
+        match self { Self::Raw(worker) => worker.pump_once(), Self::Encoded(worker) => worker.pump_once() }
+    }
+}
+
 /// Move this handle to a dedicated media thread. It owns the prepared encoder,
 /// assigned source, and the original server UDP reservation for this launch.
 pub struct StockVideoSession {
     pub client_id: String,
     pub app_id: AppId,
-    worker: SoftwareVideoPipeline<RuntimeSource>,
+    worker: VideoLane,
     lifecycle: Arc<PlaybackLease>,
     next_recovery: Option<Instant>,
 }
@@ -128,15 +156,18 @@ impl StockVideoSession {
         let recover = self.recovery_due(Instant::now())
             && self.worker.health().sent_frames > 0
             && self.lifecycle.keyframe_requested.swap(false, Ordering::AcqRel);
-        let result = if recover {
-            let refreshed = self.worker.refresh_keyframe();
-            self.next_recovery = Some(Instant::now() + KEYFRAME_COOLDOWN);
-            refreshed.and_then(|()| {
-                if self.lifecycle.stopped.load(Ordering::Acquire) { return Ok(None); }
-                self.worker.pump_once().map(Some)
-            })
-        } else {
-            self.worker.pump_once().map(Some)
+        let result = match &mut self.worker {
+            VideoLane::Raw(worker) if recover => {
+                let refreshed = worker.refresh_keyframe();
+                self.next_recovery = Some(Instant::now() + KEYFRAME_COOLDOWN);
+                refreshed.and_then(|()| {
+                    if self.lifecycle.stopped.load(Ordering::Acquire) { return Ok(None); }
+                    worker.pump_once().map(Some)
+                })
+            }
+            // The encoded graph keeps its normal one-second GOP. It is never
+            // restarted or represented as immediate recovery on a keyframe request.
+            worker => worker.pump_once().map(Some),
         };
         match result {
             Ok(step) => Ok(step),
@@ -193,7 +224,7 @@ struct Launch {
     cipher: MoonlightRtspCipher,
     session: MoonlightRtspSession,
     media: LaunchMedia,
-    prepared_video: Option<PreparedStockVideo<RuntimeSource>>,
+    prepared_video: Option<PreparedVideoLane>,
     prepared_audio: Option<PreparedAudio>,
     play_acknowledged: bool,
     control_authenticated: bool,
@@ -303,7 +334,7 @@ impl MoonlightLaunchBroker {
         if local_ip.is_unspecified() || local_ip.is_multicast() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "RTSP requires a concrete unicast address"));
         }
-        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, video_encoder: H264Backend::default(), audio_source: None, input: None, stopping: AtomicBool::new(false) })
+        Ok(Self { local_ip, state: Mutex::new(BrokerState::default()), video_source: None, headless_encoder: None, video_encoder: H264Backend::default(), audio_source: None, input: None, stopping: AtomicBool::new(false) })
     }
 
     /// Opt in for one desktop app and a node already authorized by the local UI.
@@ -314,6 +345,9 @@ impl MoonlightLaunchBroker {
     }
 
     pub fn with_authorized_pipewire(mut self, desktop_app: AppId, node_id: u32) -> io::Result<Self> {
+        if self.headless_encoder.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "headless encoded source is already configured"));
+        }
         if node_id == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "authorized PipeWire node ID must be nonzero"));
         }
@@ -327,6 +361,30 @@ impl MoonlightLaunchBroker {
             Ok(Box::new(source))
         }));
         Ok(self)
+    }
+
+    /// Opt into encoded frames from one explicitly authorized headless node.
+    /// This does not replace or relax the consent-bound desktop capture path.
+    pub fn with_headless_pipewire_encoder(
+        mut self, app: AppId, node: u32, encoder: GstEncoder,
+    ) -> io::Result<Self> {
+        if node == 0 || self.video_source.is_some() || self.headless_encoder.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "select one nonzero headless video source"));
+        }
+        self.headless_encoder = Some((app, node, encoder));
+        Ok(self)
+    }
+
+    fn prepare_stock_video(&self, app: AppId, profile: &MoonlightStreamProfile) -> Result<PreparedVideoLane, RuntimeError> {
+        if let Some((allowed, node, encoder)) = self.headless_encoder {
+            if app != allowed {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "app has no authorized headless source").into());
+            }
+            return PreparedEncodedStockVideo::prepare(node, profile, encoder).map(PreparedVideoLane::Encoded);
+        }
+        let factory = self.video_source.as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no video source configured"))?;
+        PreparedStockVideo::prepare(factory(app, profile)?, profile, self.video_encoder).map(PreparedVideoLane::Raw)
     }
 
     /// The supplied PipeWire remote is an existing portal grant, not a node ID
@@ -352,6 +410,9 @@ impl MoonlightLaunchBroker {
         mut self, desktop_app: AppId, node_id: u32,
         open_remote: impl Fn() -> io::Result<std::os::fd::OwnedFd> + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        if self.headless_encoder.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "headless encoded source is already configured"));
+        }
         if node_id == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "portal PipeWire node must be nonzero"));
         }
@@ -532,9 +593,9 @@ impl MoonlightLaunchBroker {
             let event = serve_encrypted_rtsp_transaction(&mut stream, session, cipher, timeout)?;
             let mut video_prepare_error = None;
             if matches!(event, Some(SessionEvent::Announced)) {
-                if let Some(factory) = &self.video_source {
+                if self.video_source.is_some() || self.headless_encoder.is_some() {
                     let profile = launch.session.stream_profile().expect("ANNOUNCE validates profile");
-                    match factory(launch.app_id, profile).and_then(|source| PreparedStockVideo::prepare(source, profile, self.video_encoder)) {
+                    match self.prepare_stock_video(launch.app_id, profile) {
                         Ok(prepared) => {
                             let audio = self.audio_source.as_ref().map(|factory| {
                                 let profile = launch.session.stock_audio_profile()

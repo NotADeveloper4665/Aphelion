@@ -72,3 +72,26 @@ in software; `--nvenc` selects the existing CPU-memory-to-NVENC path and fails
 if NVENC initialization fails. This switch does not make the display
 GPU-rendered or the capture zero-copy. The launcher never switches to the
 regular desktop on errors. Use `--help` for the local test and custom port options.
+
+
+## Opt-in: keep raw frames out of Aphelion's encoder pipe
+
+```sh
+bash scripts/aphelion-headless.sh --tailscale --phrase-pair --gst-nvenc --test-pattern
+```
+
+With `--gst-nvenc`, one GStreamer graph pulls frames from the existing private
+PipeWire source, converts them to NV12, and encodes using `nvh264enc`. Only H.264
+access units flow from that process to the Rust packetizer; there is no raw-frame
+pipe into FFmpeg. The encoder must initialize and produce a valid initial IDR, or
+the selected path fails explicitly. Use `--gst-x264` for the same architecture
+with GStreamer's x264 encoder. The script does not install missing plug-ins.
+Remove the flag to return to the unchanged FFmpeg path.
+
+This deliberately does not claim zero-copy: the headless graph accepts BGRA from
+the existing source and may use CPU memory and an upload to NVENC. It does not
+change the consent-bound KDE/Wayland backend or the Moonlight handshake.
+Encoded-arrival times are not GPU-capture timestamps, so the new path does not
+report capture-to-send latency. It uses a one-second GOP instead of restarting
+the encoder on a keyframe request. Hardware latency, frame ownership, and
+GPU-side zero-copy stay separate acceptance gates.

@@ -16,6 +16,7 @@ pub mod fec;
 pub mod capture;
 pub mod moonlight_session;
 pub mod encoder;
+pub mod gst_encoded_video;
 pub mod moonlight_video;
 pub mod pipeline;
 pub mod native_video_status;

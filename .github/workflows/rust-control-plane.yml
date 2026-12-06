@@ -83,11 +83,11 @@ jobs:
         run: timeout --kill-after=5s 75s dbus-run-session -- bash streamer/tests/headless_pipewire.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client"
 
       - name: Install headless virtual desktop test dependencies (CI only)
-        run: sudo apt-get install --no-install-recommends -y xvfb xauth x11-utils x11-xserver-utils gstreamer1.0-plugins-good
+        run: sudo apt-get install --no-install-recommends -y xvfb xauth x11-utils x11-xserver-utils gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
       - name: Verify the SSH-startable headless Aphelion host
         run: |
           set -euo pipefail
-          for mode in pattern virtual pattern-720p-remote; do
+          for mode in pattern virtual pattern-720p-remote gst-encoded-720p; do
             timeout --kill-after=5s 75s bash streamer/tests/headless_launcher.sh "$RUNNER_TEMP/aphelion-stock-client/aphelion-stock-client" "$mode"
           done
       - name: Install isolated mDNS test dependencies

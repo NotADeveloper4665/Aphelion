@@ -50,7 +50,7 @@ pub struct EncoderConfig {
 }
 
 impl EncoderConfig {
-    fn validate(self) -> Result<usize, EncoderError> {
+    pub(crate) fn validate(self) -> Result<usize, EncoderError> {
         if self.width == 0 || self.height == 0 || self.width % 2 != 0 || self.height % 2 != 0
             || self.frames_per_second == 0 || self.frames_per_second > 240
             || self.bitrate_kbps == 0 || self.bitrate_kbps > 200_000
@@ -332,13 +332,17 @@ fn send_unit(output: &SyncSender<EncodedAccessUnit>, timestamps: &Mutex<VecDeque
 }
 
 #[derive(Default)]
-struct AnnexBAccessUnitParser {
+pub(crate) struct AnnexBAccessUnitParser {
     bytes: Vec<u8>,
     current: Vec<Vec<u8>>,
 }
 
 impl AnnexBAccessUnitParser {
-    fn push(&mut self, input: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.bytes.len() + self.current.iter().map(Vec::len).sum::<usize>()
+    }
+
+    pub(crate) fn push(&mut self, input: &[u8]) -> Vec<Vec<Vec<u8>>> {
         self.bytes.extend_from_slice(input);
         let starts = start_codes(&self.bytes);
         if starts.len() < 2 { return Vec::new(); }

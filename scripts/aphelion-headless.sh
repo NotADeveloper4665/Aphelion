@@ -17,7 +17,9 @@ Usage: bash scripts/aphelion-headless.sh [options] [-- APPLICATION [ARG...]]
   --fps FPS             Match the Moonlight frame rate (default: 60).
   --http PORT           Manual Moonlight connection port (default: 48989).
   --https PORT          Separate TLS port (default: 48984).
-  --nvenc               Explicitly select tested NVIDIA hardware encoding (default: software).
+  --nvenc               Use the existing FFmpeg/NVENC path (default: software FFmpeg).
+  --gst-nvenc           Opt in to GStreamer capture and NVENC with an encoded-only pipe.
+  --gst-x264            Opt in to GStreamer capture and x264 with an encoded-only pipe.
 Video only: no remote input, audio, or capture of the existing KDE desktop.
 EOF
 }
@@ -48,7 +50,11 @@ while (($#)); do
         --phrase-pair) phrase_pair=1; pair_flags=(--phrase-pair); shift ;;
         --test-pattern) pattern=1; shift ;;
         --tailscale) tailnet=1; shift ;;
-        --nvenc) encoder=(--encoder=nvenc); shift ;;
+        --nvenc|--gst-nvenc|--gst-x264)
+            (("${#encoder[@]}" == 0)) || die "choose exactly one encoder"
+            encoder=("--encoder=${1#--}")
+            shift ;;
+
         --) shift; (($#)) || die "missing application after --"; app=("$@"); break ;;
         --state|--host|--display|--size|--fps|--http|--https)
             (($# >= 2)) || die "missing argument for $1"
