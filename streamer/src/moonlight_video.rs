@@ -299,9 +299,20 @@ impl MoonlightUdpSender {
             frame_index, timestamp_90khz, idr, processing_latency_tenths_ms, nals, self.cipher.as_mut(),
         ).map_err(MoonlightSendError::Packetize)?;
         let pacing = self.pacing.map(|pacing| pacing.frame(&packets));
+        #[cfg(test)]
+        let stagger = std::env::var_os("APHELION_TEST_STAGGER_SLICES").is_some() && idr;
         let start = Instant::now();
         let mut stats = MoonlightSendStats::default();
+        #[cfg(test)]
+        if stagger && packets.len() < 2 {
+            panic!("staggered multi-slice fixture needs at least two datagrams");
+        }
         for packet in packets {
+            #[cfg(test)]
+            if stagger && stats.packets == 1 {
+                std::thread::sleep(Duration::from_millis(4));
+                eprintln!("Fixture withheld remaining data and parity for frame {frame_index} after the first datagram");
+            }
             if let Some(pacing) = &pacing {
                 // Absolute offsets avoid one oversleep compounding on each
                 // packet. Never bank time or queue packets across frames.

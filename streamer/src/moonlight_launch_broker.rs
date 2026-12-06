@@ -889,18 +889,28 @@ mod tests {
             }
             broker = broker.with_approved_desktop_input(LocalSink(input_tx)).unwrap();
             broker.video_source = Some(Box::new(|_, profile| {
-                struct FixtureFrames(u32, u32, u8);
+                struct FixtureFrames(u32, u32, u8, bool);
                 impl FrameSource for FixtureFrames {
                     fn next_frame(&mut self) -> Result<crate::capture::CapturedFrame, crate::capture::CaptureError> {
                         std::thread::sleep(Duration::from_millis(16));
                         self.2 = self.2.wrapping_add(9);
                         Ok(crate::capture::CapturedFrame {
                             width: self.0, height: self.1, received_at: Instant::now(),
-                            bgra: vec![self.2; self.0 as usize * self.1 as usize * 4].into(),
+                            bgra: if self.3 {
+                                // Media fixture only: force several packets so withholding
+                                // all but the first cannot accidentally deliver a whole frame.
+                                (0..self.0 * self.1).flat_map(|i| {
+                                    let value = i.wrapping_mul(2_654_435_761).rotate_left(i % 11)
+                                        ^ u32::from(self.2).wrapping_mul(32_749);
+                                    let [b, g, r, _] = value.to_le_bytes();
+                                    [b, g, r, 255]
+                                }).collect::<Vec<_>>().into()
+                            } else { vec![self.2; self.0 as usize * self.1 as usize * 4].into() },
                         })
                     }
                 }
-                Ok(Box::new(FixtureFrames(profile.width, profile.height, 0)))
+                Ok(Box::new(FixtureFrames(profile.width, profile.height, 0,
+                    std::env::var_os("APHELION_TEST_STAGGER_SLICES").is_some())))
             }));
             broker.audio_source = Some(Box::new(|profile| {
                 let pcm = move || Ok::<_, io::Error>((0..profile.samples())
@@ -1296,6 +1306,12 @@ mod tests {
         assert_eq!(observations.iter().filter(|event| matches!(event, VideoStatus::Stopped(_))).count(), 1);
         audio_task.expect("live stock audio worker").join().unwrap().unwrap();
         for frame in [capture, recovery_capture.as_path()] {
+            if std::env::var_os("APHELION_TEST_STAGGER_SLICES").is_some() {
+                let h264 = std::fs::read(frame).unwrap();
+                let slices = h264.windows(4).filter(|w| w[..3] == [0, 0, 1] && w[3] & 31 == 5).count();
+                assert!(slices >= 4, "short receiver fixture did not deliver a four-slice IDR: {slices}");
+                eprintln!("Client core delivered a complete, staggered {slices}-slice H.264 IDR");
+            }
             let decoded = Command::new("ffmpeg").args(["-nostdin","-v","error","-xerror","-f","h264","-i"])
                 .arg(frame).args(["-frames:v","1","-pix_fmt","gray","-f","rawvideo","pipe:1"])
                 .output().unwrap();
