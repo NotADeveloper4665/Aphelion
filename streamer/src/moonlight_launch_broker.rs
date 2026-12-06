@@ -566,7 +566,9 @@ impl MoonlightLaunchBroker {
                     launch.lifecycle.stopped.store(true, Ordering::Release);
                     (address, ControlPeerState::Disconnected)
                 }
-                Some(EndpointEvent::Rejected) | None => continue,
+                // No desktop backend is wired yet. Parsed input stays inside
+                // the encrypted control transport and is never logged or emitted.
+                Some(EndpointEvent::Input(_)) | Some(EndpointEvent::Rejected) | None => continue,
             };
             peers.push(ControlPeer { client_id: launch.client_id.clone(), app_id: launch.app_id, address, state });
         }

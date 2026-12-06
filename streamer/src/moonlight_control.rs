@@ -10,6 +10,7 @@ use rusty_enet::{Event, Host, HostSettings, PacketKind, PeerID};
 
 use crate::{
     moonlight_control_v2::{ControlReceiver, StartupMessage},
+    moonlight_input::InputEvent,
     moonlight_session::MediaPortPair,
     moonlight_video::ReservedUdpPortPair,
 };
@@ -23,6 +24,7 @@ const MAX_PENDING_BYTES: usize = 32 * 1024;
 pub(crate) enum EndpointEvent {
     Admitted(SocketAddr),
     StartupAuthenticated(SocketAddr),
+    Input(InputEvent),
     Disconnected(SocketAddr),
     Rejected,
 }
@@ -96,13 +98,17 @@ impl ControlEndpoint {
                     let Some((owner, address)) = self.owner else { continue; };
                     if peer.id() != owner { continue; }
 
-                    // Verify every record to maintain the replay window across
-                    // channels. Only reliable startup on the generic channel can
-                    // change state. In particular, no input payload is delivered.
+                    // Verify before reading any input and update replay state
+                    // across channels. Devices can't become active before startup.
                     let Ok(message) = self.receiver.decode(packet.data()) else { continue; };
-                    if channel_id != GENERIC_CHANNEL || !matches!(packet.kind(), PacketKind::Reliable) {
+                    if !matches!(packet.kind(), PacketKind::Reliable) { continue; }
+                    if let StartupMessage::Input(event) = message {
+                        if matches!(self.startup, Startup::Authenticated) && event.channel() == channel_id {
+                            return Ok(Some(EndpointEvent::Input(event)));
+                        }
                         continue;
                     }
+                    if channel_id != GENERIC_CHANNEL { continue; }
                     match (self.startup, message) {
                         (Startup::WaitingIdr, StartupMessage::RequestIdr) => self.startup = Startup::WaitingStartB,
                         (Startup::WaitingStartB, StartupMessage::StartB) => {
@@ -158,6 +164,68 @@ mod tests {
         }
         let (again, _) = connect(&mut endpoint, address, "127.0.0.1:0", token);
         assert!(matches!(again, EndpointEvent::Rejected));
+    }
+
+    #[test]
+    fn encrypted_input_needs_stock_startup_exact_channel_and_valid_tag() {
+        use crate::{
+            moonlight_control_v2::tests::stock_control_record,
+            moonlight_input::{tests::stock_input, KEYBOARD_CHANNEL, MOUSE_CHANNEL},
+        };
+        use rusty_enet::Packet;
+        let key = [17; 16];
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let reserved = ReservedUdpPortPair::bind(ip).unwrap();
+        let address = SocketAddr::new(ip, reserved.ports().rtp());
+        let mut endpoint = ControlEndpoint::from_reserved(reserved, ControlReceiver::new(&key)).unwrap();
+        let token = endpoint.connect_token().get();
+        let (connected, mut client) = connect(&mut endpoint, address, "127.0.0.1:0", token);
+        assert!(matches!(connected, EndpointEvent::Admitted(_)));
+        let key_wire = stock_input(3, &[0, b'W', 0x80, 0, 0, 0]);
+        let motion_wire = stock_input(7, &[0xff, 0xfb, 0, 6]);
+
+        let peer = client.connected_peers_mut().next().unwrap();
+        peer.send(KEYBOARD_CHANNEL, &Packet::reliable(stock_control_record(&key, 1, 0x0206, &key_wire))).unwrap();
+        let before_startup = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < before_startup {
+            let _ = client.service().unwrap();
+            assert!(endpoint.poll(ip).unwrap().is_none(), "no pre-startup desktop event");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let peer = client.connected_peers_mut().next().unwrap();
+        peer.send(GENERIC_CHANNEL, &Packet::reliable(stock_control_record(&key, 2, 0x0302, &[0,0]))).unwrap();
+        peer.send(GENERIC_CHANNEL, &Packet::reliable(stock_control_record(&key, 3, 0x0307, &[0]))).unwrap();
+        assert!(matches!(next_event(&mut endpoint, &mut client, ip), EndpointEvent::StartupAuthenticated(_)));
+
+        let peer = client.connected_peers_mut().next().unwrap();
+        let mut tampered = stock_control_record(&key, 4, 0x0206, &key_wire);
+        tampered[8] ^= 1;
+        peer.send(KEYBOARD_CHANNEL, &Packet::reliable(tampered)).unwrap();
+        peer.send(KEYBOARD_CHANNEL, &Packet::reliable(stock_control_record(&key, 5, 0x0206, &motion_wire))).unwrap();
+        let valid_motion = stock_control_record(&key, 6, 0x0206, &motion_wire);
+        peer.send(MOUSE_CHANNEL, &Packet::reliable(valid_motion.clone())).unwrap();
+        peer.send(MOUSE_CHANNEL, &Packet::reliable(valid_motion)).unwrap(); // replay
+        assert!(matches!(next_event(&mut endpoint, &mut client, ip),
+            EndpointEvent::Input(InputEvent::RelativeMotion { dx: -5, dy: 6 })));
+
+        client.connected_peers_mut().next().unwrap().send(KEYBOARD_CHANNEL,
+            &Packet::reliable(stock_control_record(&key, 7, 0x0206, &key_wire))).unwrap();
+        assert!(matches!(next_event(&mut endpoint, &mut client, ip),
+            EndpointEvent::Input(InputEvent::Key { evdev: 17, pressed: true })));
+        while let Some(event) = endpoint.poll(ip).unwrap() {
+            assert!(!matches!(event, EndpointEvent::Input(_)), "replay must not produce desktop events");
+        }
+    }
+
+    fn next_event(endpoint: &mut ControlEndpoint, client: &mut Host<UdpSocket>, ip: IpAddr) -> EndpointEvent {
+        let timeout = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < timeout);
+            let _ = client.service().unwrap();
+            if let Some(event) = endpoint.poll(ip).unwrap() { return event; }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn connect(

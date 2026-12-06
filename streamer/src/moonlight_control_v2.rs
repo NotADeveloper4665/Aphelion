@@ -4,12 +4,15 @@
 use aes_gcm::{aead::{Aead, KeyInit}, Aes128Gcm, Nonce};
 use zeroize::Zeroizing;
 
+use crate::moonlight_input::{parse_stock_input, InputEvent, InputPacketError};
+
 const MAX_RECORD_BYTES: usize = 4096;
 const HEADER_BYTES: usize = 8;
 const TAG_BYTES: usize = 16;
 const INNER_HEADER_BYTES: usize = 4;
 const GEN7_IDR: u16 = 0x0302;
 const GEN7_START_B: u16 = 0x0307;
+const GEN7_INPUT: u16 = 0x0206;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecordError {
@@ -22,6 +25,7 @@ pub(crate) enum RecordError {
 pub(crate) enum StartupMessage {
     RequestIdr,
     StartB,
+    Input(InputEvent),
     Other,
 }
 
@@ -69,6 +73,11 @@ impl ControlReceiver {
             (GEN7_IDR, [0, 0]) => Ok(StartupMessage::RequestIdr),
             (GEN7_START_B, [0]) => Ok(StartupMessage::StartB),
             (GEN7_IDR | GEN7_START_B, _) => Err(RecordError::Frame),
+            (GEN7_INPUT, payload) => match parse_stock_input(payload) {
+                Ok(event) => Ok(StartupMessage::Input(event)),
+                Err(InputPacketError::Unsupported) => Ok(StartupMessage::Other),
+                Err(InputPacketError::Frame) => Err(RecordError::Frame),
+            },
             // Other authenticated records may be interleaved on different ENet
             // channels. Count their sequence without delivering their contents.
             _ => Ok(StartupMessage::Other),
@@ -139,13 +148,13 @@ pub(crate) mod tests {
         let mut receiver = ControlReceiver::new(&key);
         let record = |seq, ty, payload: &[u8]| stock_control_record(&key, seq, ty, payload);
         assert_eq!(receiver.decode(&record(3, GEN7_IDR, &[0, 0])), Ok(StartupMessage::RequestIdr));
-        assert_eq!(receiver.decode(&record(1, 0x0206, &[0x10])), Ok(StartupMessage::Other));
-        assert_eq!(receiver.decode(&record(1, 0x0206, &[0x10])), Err(RecordError::Replay));
+        assert_eq!(receiver.decode(&record(1, 0x0201, &[0x10])), Ok(StartupMessage::Other));
+        assert_eq!(receiver.decode(&record(1, 0x0201, &[0x10])), Err(RecordError::Replay));
         let mut forgery = record(2000, GEN7_START_B, &[0]);
         forgery[8] ^= 1;
         assert_eq!(receiver.decode(&forgery), Err(RecordError::Authentication));
         assert_eq!(receiver.decode(&record(4, GEN7_START_B, &[0])), Ok(StartupMessage::StartB));
-        assert_eq!(receiver.decode(&record(200, 0x0206, &[0x10])), Ok(StartupMessage::Other));
+        assert_eq!(receiver.decode(&record(200, 0x0201, &[0x10])), Ok(StartupMessage::Other));
         assert_eq!(receiver.decode(&record(5, GEN7_START_B, &[0])), Err(RecordError::Replay));
         let mut bad_length = record(201, GEN7_START_B, &[0]);
         bad_length[2] ^= 1;
