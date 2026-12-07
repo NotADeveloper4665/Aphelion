@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Install Fedora build tools
-        run: dnf -y install git-core cargo cmake gcc gcc-c++ make opus-devel pkgconf-pkg-config rpm-build tar gzip
+        run: dnf -y install git-core cargo cmake gcc gcc-c++ make opus-devel pkgconf-pkg-config rpm-build tar gzip python3
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -58,6 +58,9 @@ jobs:
           rpm -qp --requires "${rpm[0]}" | LC_ALL=C sort -u
           dnf -y install "${rpm[0]}"
           aphelion-kde --help
+          test -s /usr/share/licenses/aphelion/THIRD-PARTY-RUST/inventory.json
+          cmp packaging/fedora/upstream-notices/asn1-rs-impl-0.2.0/LICENSE-MIT /usr/share/licenses/aphelion/THIRD-PARTY-RUST/asn1-rs-impl/LICENSE-MIT
+          cmp packaging/fedora/upstream-notices/asn1-rs-impl-0.2.0/LICENSE-APACHE /usr/share/licenses/aphelion/THIRD-PARTY-RUST/asn1-rs-impl/LICENSE-APACHE
           cmp streamer/src/phrase_words/LICENSE /usr/share/licenses/aphelion/BIP39-LICENSE
           for element in pipewiresrc h264parse glupload glcolorconvert; do
             gst-inspect-1.0 "$element" >/dev/null

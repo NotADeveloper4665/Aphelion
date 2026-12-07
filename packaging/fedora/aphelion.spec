@@ -47,7 +47,10 @@ install -Dpm0755 scripts/aphelion-kde.py %{buildroot}%{_libexecdir}/aphelion/aph
 install -Dpm0755 packaging/fedora/aphelion-kde %{buildroot}%{_bindir}/aphelion-kde
 install -Dpm0644 streamer/src/phrase_words/LICENSE %{buildroot}%{_licensedir}/%{name}/BIP39-LICENSE
 
+cp -a THIRD-PARTY-RUST %{buildroot}%{_licensedir}/%{name}/THIRD-PARTY-RUST
+
 %files
+%license %{_licensedir}/%{name}/THIRD-PARTY-RUST
 %license %{_licensedir}/%{name}/BIP39-LICENSE
 %if @APHELION_DISTRIBUTABLE@
 %license LICENSE

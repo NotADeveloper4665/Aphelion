@@ -55,6 +55,9 @@ if [[ -e .cargo/config.toml || -e .cargo/config ]]; then
     exit 1
 fi
 cargo vendor --locked vendor > .cargo/config.toml
+notice_args=()
+if [[ "$distributable" == 1 ]]; then notice_args+=(--require-reviewed-inputs); fi
+python3 packaging/fedora/collect-rust-notices.py "${notice_args[@]}"
 SOURCE_DATE_EPOCH=$(git -C "$repo" show -s --format=%ct "$full_revision")
 export SOURCE_DATE_EPOCH
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
