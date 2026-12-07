@@ -83,7 +83,20 @@ def main(host_log, client_log, fps):
     print(f"FRAME_TIMING ready-to-first-UDP p95={p95([host[b][2]-host[b][1] for _, b in pairs])/1000:.2f} ms")
     handoff = read_rows(host_log, "APHELION_ENCODED_HANDOFF", 3)
     first_packet = read_rows(host_log, "APHELION_FIRST_PACKET", 4)
-    print_first_packet_breakdown(first_packet_spans(host, handoff, first_packet), pairs, late_send)
+    spans = first_packet_spans(host, handoff, first_packet)
+    print_first_packet_breakdown(spans, pairs, late_send)
+    cpu = read_rows(host_log, "APHELION_PACKET_CPU", 2)
+    observed = [(a, b) for a, b in late_send if all(f in spans and f in cpu for f in (a, b))]
+    if observed:
+        deltas = []
+        for a, b in observed:
+            elapsed_delta = spans[b][1] - spans[a][1]
+            cpu_delta = cpu[b][0] - cpu[a][0]
+            deltas.append((elapsed_delta, cpu_delta, elapsed_delta - cpu_delta))
+        medians = [statistics.median(x)/1000 for x in zip(*deltas)]
+        print(f"FRAME_TIMING packetize CPU split on late gaps: {len(deltas)} pairs; "
+              f"wall signed-median={medians[0]:.3f} ms; thread-CPU signed-median={medians[1]:.3f} ms; "
+              f"wall-minus-CPU signed-median={medians[2]:.3f} ms")
     matched = {b for _, b in pairs if b in handoff and host[b][1] <= handoff[b][0] <= host[b][2]}
     if matched:
         returned = [b for b in matched if handoff[b][1] >= host[b][1]]

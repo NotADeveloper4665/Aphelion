@@ -211,12 +211,13 @@ struct SenderTimingTrace {
     handoff: Option<crate::gst_encoded_video::EncodedHandoff>,
     handoffs: Vec<(u32, crate::gst_encoded_video::EncodedHandoff)>,
     first_packet: Vec<(u32, u64, u64, u64)>,
+    packet_cpu: Vec<(u32, u64)>,
 }
 impl SenderTimingTrace {
     fn from_env() -> Option<Self> {
         (std::env::var("APHELION_FRAME_TIMING").as_deref() == Ok("1")).then(|| Self {
             base: Instant::now(), ready: None, rows: Vec::with_capacity(TIMING_SAMPLE_LIMIT),
-            handoff: None, handoffs: Vec::new(), first_packet: Vec::new(),
+            handoff: None, handoffs: Vec::new(), first_packet: Vec::new(), packet_cpu: Vec::new(),
         })
     }
     fn us(&self, instant: Instant) -> u64 {
@@ -239,9 +240,27 @@ impl Drop for SenderTimingTrace {
         for &(frame, pack_start, pack_end, first_call) in &self.first_packet {
             let _ = writeln!(line, "APHELION_FIRST_PACKET {frame} {pack_start} {pack_end} {first_call}");
         }
+        for &(frame, cpu_us) in &self.packet_cpu {
+            let _ = writeln!(line, "APHELION_PACKET_CPU {frame} {cpu_us}");
+        }
         eprint!("{line}");
     }
 }
+
+/// CPU time of this sender thread, not elapsed time or whole-process CPU use.
+#[cfg(target_os = "linux")]
+fn sender_thread_cpu_micros() -> Option<u64> {
+    let mut ts = nix::libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime receives a valid writable timespec that lives through the call.
+    if unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return None;
+    }
+    u64::try_from(ts.tv_sec).ok()?.checked_mul(1_000_000)?
+        .checked_add(u64::try_from(ts.tv_nsec).ok()? / 1_000)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sender_thread_cpu_micros() -> Option<u64> { None }
 
 /// UDP delivery for already-negotiated video peer details. RTSP/UDP port negotiation
 /// remains the caller's responsibility; no media is sent over control IPC.
@@ -349,9 +368,11 @@ impl MoonlightUdpSender {
     ) -> Result<MoonlightSendStats, MoonlightSendError> {
         let tracing = self.timing.as_ref().is_some_and(|trace| trace.rows.len() < TIMING_SAMPLE_LIMIT);
         let pack_start = tracing.then(Instant::now);
+        let cpu_start = if tracing { sender_thread_cpu_micros() } else { None };
         let packets = self.packetizer.packetize(
             frame_index, timestamp_90khz, idr, processing_latency_tenths_ms, nals, self.cipher.as_mut(),
         ).map_err(MoonlightSendError::Packetize)?;
+        let cpu_us = cpu_start.and_then(|start| sender_thread_cpu_micros()?.checked_sub(start));
         let pack_end = tracing.then(Instant::now);
         let packetize_us = pack_start.zip(pack_end)
             .map(|(start, end)| end.duration_since(start).as_micros() as u64).unwrap_or(0);
@@ -394,6 +415,7 @@ impl MoonlightUdpSender {
                 let first_packet = (frame_index, trace.us(begin), trace.us(end), trace.us(call));
                 trace.first_packet.push(first_packet);
             }
+            if let Some(cpu_us) = cpu_us { trace.packet_cpu.push((frame_index, cpu_us)); }
             if let Some(handoff) = trace.handoff.take() { trace.handoffs.push((frame_index, handoff)); }
         }
         Ok(stats)
