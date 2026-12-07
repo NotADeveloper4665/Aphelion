@@ -210,12 +210,13 @@ struct SenderTimingTrace {
     rows: Vec<(u32, bool, u64, u64, u64, u64, usize)>,
     handoff: Option<crate::gst_encoded_video::EncodedHandoff>,
     handoffs: Vec<(u32, crate::gst_encoded_video::EncodedHandoff)>,
+    first_packet: Vec<(u32, u64, u64, u64)>,
 }
 impl SenderTimingTrace {
     fn from_env() -> Option<Self> {
         (std::env::var("APHELION_FRAME_TIMING").as_deref() == Ok("1")).then(|| Self {
             base: Instant::now(), ready: None, rows: Vec::with_capacity(TIMING_SAMPLE_LIMIT),
-            handoff: None, handoffs: Vec::new(),
+            handoff: None, handoffs: Vec::new(), first_packet: Vec::new(),
         })
     }
     fn us(&self, instant: Instant) -> u64 {
@@ -234,6 +235,9 @@ impl Drop for SenderTimingTrace {
             let dequeue = self.us(handoff.dequeued_at);
             let returned = handoff.returned_at.get().map(|at| self.us(*at) as i64).unwrap_or(-1);
             let _ = writeln!(line, "APHELION_ENCODED_HANDOFF {frame} {dequeue} {returned}");
+        }
+        for &(frame, pack_start, pack_end, first_call) in &self.first_packet {
+            let _ = writeln!(line, "APHELION_FIRST_PACKET {frame} {pack_start} {pack_end} {first_call}");
         }
         eprint!("{line}");
     }
@@ -348,7 +352,10 @@ impl MoonlightUdpSender {
         let packets = self.packetizer.packetize(
             frame_index, timestamp_90khz, idr, processing_latency_tenths_ms, nals, self.cipher.as_mut(),
         ).map_err(MoonlightSendError::Packetize)?;
-        let packetize_us = pack_start.map(|start| start.elapsed().as_micros() as u64).unwrap_or(0);
+        let pack_end = tracing.then(Instant::now);
+        let packetize_us = pack_start.zip(pack_end)
+            .map(|(start, end)| end.duration_since(start).as_micros() as u64).unwrap_or(0);
+        let mut first_call_at = None;
         let mut first_sent = None;
         let pacing = self.pacing.map(|pacing| pacing.frame(&packets));
         #[cfg(test)]
@@ -371,6 +378,7 @@ impl MoonlightUdpSender {
                 let sent_wire = stats.bytes + stats.packets * pacing.ip_udp_header_bytes;
                 wait_for_packet(start.elapsed(), pacing.due(sent_wire));
             }
+            if tracing && stats.packets == 0 { first_call_at = Some(Instant::now()); }
             let sent = self.socket.send_to(&packet, self.destination).map_err(MoonlightSendError::Io)?;
             if sent != packet.len() { return Err(MoonlightSendError::PartialDatagram { expected: packet.len(), sent }); }
             if tracing && stats.packets == 0 { first_sent = Some(Instant::now()); }
@@ -382,6 +390,10 @@ impl MoonlightUdpSender {
             let first = trace.us(first);
             let last = trace.us(Instant::now());
             trace.rows.push((frame_index, idr, ready, first, last, packetize_us, stats.packets));
+            if let (Some(begin), Some(end), Some(call)) = (pack_start, pack_end, first_call_at) {
+                let first_packet = (frame_index, trace.us(begin), trace.us(end), trace.us(call));
+                trace.first_packet.push(first_packet);
+            }
             if let Some(handoff) = trace.handoff.take() { trace.handoffs.push((frame_index, handoff)); }
         }
         Ok(stats)

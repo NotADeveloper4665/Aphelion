@@ -22,6 +22,38 @@ def p95(values):
     return sorted(values)[math.ceil(.95 * len(values)) - 1]
 
 
+FIRST_PACKET_STAGES = ("pre-packetize", "packetize", "pre-syscall", "send-syscall")
+
+
+def first_packet_spans(host, handoff, first_packet):
+    """Use one clock and keep the split additive per frame."""
+    spans = {}
+    for frame in host.keys() & handoff.keys() & first_packet.keys():
+        dequeue = handoff[frame][0]
+        begin, end, call = first_packet[frame]
+        first = host[frame][2]
+        if 0 < dequeue <= begin <= end <= call <= first:
+            spans[frame] = (begin - dequeue, end - begin, call - end, first - call)
+    return spans
+
+
+def print_first_packet_breakdown(spans, pairs, late_send):
+    frames = [b for _, b in pairs if b in spans]
+    if not frames:
+        return
+    print(f"FRAME_TIMING first-packet split: {len(frames)} frames; " +
+          "; ".join(f"{name} p95={p95([spans[b][i] for b in frames])/1000:.3f} ms"
+                    for i, name in enumerate(FIRST_PACKET_STAGES)))
+    deltas = [tuple(y - x for x, y in zip(spans[a], spans[b]))
+              for a, b in late_send if a in spans and b in spans]
+    if deltas:
+        print(f"FRAME_TIMING first-packet delta on late gaps: {len(deltas)} pairs; " +
+              "; ".join(f"{name} signed-median={statistics.median([d[i] for d in deltas])/1000:.3f} ms "
+                        f"largest-increase={max(0, max(d[i] for d in deltas))/1000:.3f} ms"
+                        for i, name in enumerate(FIRST_PACKET_STAGES)) +
+              f"; total-post-dequeue signed-median={statistics.median(map(sum, deltas))/1000:.3f} ms")
+
+
 def main(host_log, client_log, fps):
     host = read_rows(host_log, "APHELION_FRAME_TIMING", 7)
     client = read_rows(client_log, "APHELION_CLIENT_TIMING", 2)
@@ -50,6 +82,8 @@ def main(host_log, client_log, fps):
           f"other={len(late_send)-late_ready-prior_send_busy}")
     print(f"FRAME_TIMING ready-to-first-UDP p95={p95([host[b][2]-host[b][1] for _, b in pairs])/1000:.2f} ms")
     handoff = read_rows(host_log, "APHELION_ENCODED_HANDOFF", 3)
+    first_packet = read_rows(host_log, "APHELION_FIRST_PACKET", 4)
+    print_first_packet_breakdown(first_packet_spans(host, handoff, first_packet), pairs, late_send)
     matched = {b for _, b in pairs if b in handoff and host[b][1] <= handoff[b][0] <= host[b][2]}
     if matched:
         returned = [b for b in matched if handoff[b][1] >= host[b][1]]
