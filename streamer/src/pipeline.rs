@@ -179,14 +179,15 @@ impl EncodedStockVideo {
     pub(crate) fn health(&self) -> PipelineHealth { self.health }
 
     pub(crate) fn pump_once(&mut self) -> Result<PipelineStep, PipelineError> {
-        let unit = match self.initial_idr.take() {
-            Some(unit) => unit,
-            None => self.source.next().map_err(|error| {
+        let (unit, handoff) = match self.initial_idr.take() {
+            Some(unit) => (unit, None),
+            None => self.source.next_with_handoff().map_err(|error| {
                 self.health.encoder_failures = self.health.encoder_failures.saturating_add(1);
                 PipelineError::EncodedSource(error)
             })?,
         };
         let frame_index = self.next_frame_index;
+        self.sender.note_encoded_handoff(handoff);
         let stats = send_unit_with_timing(&mut self.sender, self.stream_epoch, frame_index, unit, false)
             .map_err(|error| {
                 if matches!(&error, PipelineError::Sender(_)) {

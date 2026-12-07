@@ -49,6 +49,22 @@ def main(host_log, client_log, fps):
           f"prior-send-still-active={prior_send_busy} "
           f"other={len(late_send)-late_ready-prior_send_busy}")
     print(f"FRAME_TIMING ready-to-first-UDP p95={p95([host[b][2]-host[b][1] for _, b in pairs])/1000:.2f} ms")
+    handoff = read_rows(host_log, "APHELION_ENCODED_HANDOFF", 3)
+    matched = {b for _, b in pairs if b in handoff and host[b][1] <= handoff[b][0] <= host[b][2]}
+    if matched:
+        returned = [b for b in matched if handoff[b][1] >= host[b][1]]
+        print(f"FRAME_TIMING encoded handoff: {len(matched)} frames, "
+              f"pre-send-to-dequeue p95={p95([handoff[b][0] - host[b][1] for b in matched])/1000:.2f} ms; "
+              f"dequeue-to-first-UDP p95={p95([host[b][2] - handoff[b][0] for b in matched])/1000:.2f} ms")
+        if returned:
+            before_return = sum(handoff[b][0] < handoff[b][1] for b in returned)
+            print(f"FRAME_TIMING producer send-call p95={p95([handoff[b][1] - host[b][1] for b in returned])/1000:.2f} ms; "
+                  f"dequeue-before-send-return={before_return}/{len(returned)} (not queue residence)")
+        observed = [(a,b) for a,b in late_send if a in matched and b in matched]
+        pre = sum(handoff[b][0]-host[b][1] > handoff[a][0]-host[a][1] for a,b in observed)
+        post = sum(host[b][2]-handoff[b][0] > host[a][2]-handoff[a][0] for a,b in observed)
+        print(f"FRAME_TIMING late sends with increased delay: pre-dequeue={pre}, "
+              f"post-dequeue={post}, matched={len(observed)} (counts may overlap)")
     print(f"FRAME_TIMING packetization p95={p95([host[b][4] for _, b in pairs])/1000:.2f} ms; "
           f"first-to-last UDP send p95={p95([host[b][3]-host[b][2] for _, b in pairs])/1000:.2f} ms")
 

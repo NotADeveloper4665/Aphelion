@@ -6,7 +6,7 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Condvar, Mutex, mpsc::{self, Receiver, RecvTimeoutError, SyncSender}},
+    sync::{Arc, Condvar, Mutex, OnceLock, mpsc::{self, Receiver, RecvTimeoutError, SyncSender}},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -228,9 +228,16 @@ impl GpuAudit {
     }
 }
 
+/// Channel API observations, not the queue admission instant.
+pub(crate) struct EncodedHandoff {
+    pub(crate) dequeued_at: Instant,
+    pub(crate) returned_at: Arc<OnceLock<Instant>>,
+}
+type QueuedAccessUnit = (EncodedAccessUnit, Option<Arc<OnceLock<Instant>>>);
+
 pub(crate) struct GstEncodedVideo {
     child: Child,
-    output: Option<Receiver<io::Result<EncodedAccessUnit>>>,
+    output: Option<Receiver<io::Result<QueuedAccessUnit>>>,
     reader: Option<JoinHandle<()>>,
     audit: Option<Arc<GpuAudit>>,
     audit_reader: Option<JoinHandle<()>>,
@@ -274,24 +281,32 @@ impl GstEncodedVideo {
         let stdout = source.child.stdout.take().ok_or_else(|| io::Error::other("missing GStreamer H.264 pipe"))?;
         let eager_aud = matches!(input, GstInput::KwinDmaBuf(_))
             && env::var("APHELION_EXPERIMENT_EAGER_AUD").as_deref() == Ok("1");
+        let trace = env::var("APHELION_FRAME_TIMING").as_deref() == Ok("1");
         let (sender, output) = mpsc::sync_channel(2);
         source.output = Some(output);
         source.reader = Some(thread::Builder::new().name("aphelion-encoded-video".into()).spawn(move || {
-            if let Err(error) = read_units(stdout, &sender, eager_aud) { let _ = sender.send(Err(error)); }
+            if let Err(error) = read_units(stdout, &sender, eager_aud, trace) { let _ = sender.send(Err(error)); }
         })?);
         Ok(source)
     }
 
     pub(crate) fn next(&mut self) -> io::Result<EncodedAccessUnit> {
+        self.next_with_handoff().map(|(unit, _)| unit)
+    }
+
+    pub(crate) fn next_with_handoff(&mut self) -> io::Result<(EncodedAccessUnit, Option<EncodedHandoff>)> {
         let timeout = if self.audit.is_some() && !self.started { GPU_START_DEADLINE } else { FRAME_DEADLINE };
         let deadline = Instant::now() + timeout;
         if let Some(audit) = &self.audit { audit.check()?; }
         match self.output.as_ref().expect("source owns receiver while live").recv_timeout(timeout) {
             Ok(result) => {
-                let unit = result?;
+                let (unit, returned_at) = result?;
+                let handoff = returned_at.map(|returned_at| EncodedHandoff {
+                    dequeued_at: Instant::now(), returned_at,
+                });
                 if let Some(audit) = &self.audit { audit.verify_output(deadline)?; }
                 self.started = true;
-                Ok(unit)
+                Ok((unit, handoff))
             },
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(audit) = &self.audit { audit.check()?; }
@@ -320,7 +335,11 @@ impl Drop for GstEncodedVideo {
     }
 }
 
-fn read_units(mut bytes: impl Read, output: &SyncSender<io::Result<EncodedAccessUnit>>, eager_aud: bool) -> io::Result<()> {
+fn read_units(
+    mut bytes: impl Read, output: &SyncSender<io::Result<QueuedAccessUnit>>,
+    eager_aud: bool, trace: bool,
+) -> io::Result<()> {
+    let mut remaining = if trace { crate::moonlight_video::TIMING_SAMPLE_LIMIT } else { 0 };
     let mut chunk = [0; 16 * 1024];
     let mut parser = if eager_aud { AnnexBAccessUnitParser::with_eager_aud_boundary() }
         else { AnnexBAccessUnitParser::default() };
@@ -336,9 +355,13 @@ fn read_units(mut bytes: impl Read, output: &SyncSender<io::Result<EncodedAccess
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "encoded H.264 unit is too large"));
             }
             // This is arrival of encoded bytes, not a measured capture timestamp.
-            if output.send(Ok(EncodedAccessUnit { nals, received_at: Some(Instant::now()) })).is_err() {
+            let returned_at = (remaining != 0).then(|| Arc::new(OnceLock::new()));
+            remaining = remaining.saturating_sub(1);
+            let reader_marker = returned_at.clone();
+            if output.send(Ok((EncodedAccessUnit { nals, received_at: Some(Instant::now()) }, reader_marker))).is_err() {
                 return Ok(());
             }
+            if let Some(returned_at) = returned_at { let _ = returned_at.set(Instant::now()); }
         }
         if parser.buffered_bytes() > MAX_PARTIAL_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "encoded H.264 has no bounded access-unit framing"));
@@ -412,8 +435,9 @@ mod tests {
     fn reads_annex_b_units_but_does_not_release_incomplete_final_frames() {
         let (tx, rx) = mpsc::sync_channel(2);
         let stream = b"\0\0\x01\x09a\0\0\x01\x67b\0\0\x01\x68c\0\0\x01\x65d\0\0\x01\x09e\0\0\x01\x41f";
-        read_units(&stream[..], &tx, false).unwrap();
-        let first = rx.try_recv().unwrap().unwrap();
+        read_units(&stream[..], &tx, false, true).unwrap();
+        let (first, marker) = rx.try_recv().unwrap().unwrap();
+        assert!(marker.unwrap().get().copied().unwrap() >= first.received_at.unwrap());
         assert_eq!(first.nals.iter().map(|n| n[0] & 31).collect::<Vec<_>>(), [9, 7, 8, 5]);
         assert!(rx.try_recv().is_err());
     }

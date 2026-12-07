@@ -202,17 +202,20 @@ fn wait_for_packet(now: Duration, due: Duration) {
     if !delay.is_zero() { thread::sleep(delay); }
 }
 
-const TIMING_SAMPLE_LIMIT: usize = 600;
+pub(crate) const TIMING_SAMPLE_LIMIT: usize = 600;
 
 struct SenderTimingTrace {
     base: Instant,
     ready: Option<Instant>,
     rows: Vec<(u32, bool, u64, u64, u64, u64, usize)>,
+    handoff: Option<crate::gst_encoded_video::EncodedHandoff>,
+    handoffs: Vec<(u32, crate::gst_encoded_video::EncodedHandoff)>,
 }
 impl SenderTimingTrace {
     fn from_env() -> Option<Self> {
         (std::env::var("APHELION_FRAME_TIMING").as_deref() == Ok("1")).then(|| Self {
             base: Instant::now(), ready: None, rows: Vec::with_capacity(TIMING_SAMPLE_LIMIT),
+            handoff: None, handoffs: Vec::new(),
         })
     }
     fn us(&self, instant: Instant) -> u64 {
@@ -226,6 +229,11 @@ impl Drop for SenderTimingTrace {
         use std::fmt::Write;
         for &(frame, idr, ready, first, last, pack, packets) in &self.rows {
             let _ = writeln!(line, "APHELION_FRAME_TIMING {frame} {} {ready} {first} {last} {pack} {packets}", u8::from(idr));
+        }
+        for (frame, handoff) in &self.handoffs {
+            let dequeue = self.us(handoff.dequeued_at);
+            let returned = handoff.returned_at.get().map(|at| self.us(*at) as i64).unwrap_or(-1);
+            let _ = writeln!(line, "APHELION_ENCODED_HANDOFF {frame} {dequeue} {returned}");
         }
         eprint!("{line}");
     }
@@ -317,6 +325,12 @@ impl MoonlightUdpSender {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.socket.local_addr() }
 
+    pub(crate) fn note_encoded_handoff(&mut self, handoff: Option<crate::gst_encoded_video::EncodedHandoff>) {
+        if let Some(trace) = &mut self.timing {
+            if trace.rows.len() < TIMING_SAMPLE_LIMIT { trace.handoff = handoff; }
+        }
+    }
+
     pub(crate) fn note_frame_ready(&mut self, received_at: Instant) {
         if let Some(trace) = &mut self.timing { trace.ready = Some(received_at); }
     }
@@ -368,6 +382,7 @@ impl MoonlightUdpSender {
             let first = trace.us(first);
             let last = trace.us(Instant::now());
             trace.rows.push((frame_index, idr, ready, first, last, packetize_us, stats.packets));
+            if let Some(handoff) = trace.handoff.take() { trace.handoffs.push((frame_index, handoff)); }
         }
         Ok(stats)
     }
